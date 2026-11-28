@@ -75,6 +75,19 @@ pub const skipAny = @import("skip.zig").skipAny;
 pub const packAny = @import("any.zig").packAny;
 pub const unpackAny = @import("any.zig").unpackAny;
 
+const unpackAnyAt = @import("any.zig").unpackAnyAt;
+const unpackArrayAt = @import("array.zig").unpackArrayAt;
+const unpackArrayIntoAt = @import("array.zig").unpackArrayIntoAt;
+const unpackMapAt = @import("map.zig").unpackMapAt;
+const unpackMapIntoAt = @import("map.zig").unpackMapIntoAt;
+const unpackStructAt = @import("struct.zig").unpackStructAt;
+const unpackUnionAt = @import("union.zig").unpackUnionAt;
+
+/// Guards against stack exhaustion from deeply nested input. Only reached by
+/// recursive types and skipped values, since nesting depth is otherwise
+/// bounded by the Zig type.
+pub const max_depth = 256;
+
 pub const Packer = struct {
     writer: *std.Io.Writer,
 
@@ -150,6 +163,11 @@ pub const Packer = struct {
 pub const Unpacker = struct {
     reader: *std.Io.Reader,
     allocator: Allocator,
+    /// How many containers enclose the values read through this unpacker. The
+    /// library sets it; leave it alone. A custom `msgpackRead` counts as one
+    /// level and is handed the depth below it, so nesting through it still
+    /// counts toward `max_depth`.
+    depth: u16 = 0,
 
     pub fn init(reader: *std.Io.Reader, allocator: Allocator) Unpacker {
         return .{
@@ -199,11 +217,11 @@ pub const Unpacker = struct {
     }
 
     pub fn readArray(self: Unpacker, comptime T: type) ![]T {
-        return unpackArray(self.reader, self.allocator, []T);
+        return unpackArrayAt(self.reader, self.allocator, []T, self.depth);
     }
 
     pub fn readArrayInto(self: Unpacker, comptime T: type, buffer: []T) ![]T {
-        return unpackArrayInto(self.reader, self.allocator, T, buffer);
+        return unpackArrayIntoAt(self.reader, self.allocator, T, buffer, self.depth);
     }
 
     pub fn readMapHeader(self: Unpacker, comptime T: type) !T {
@@ -211,19 +229,19 @@ pub const Unpacker = struct {
     }
 
     pub fn readMap(self: Unpacker, comptime T: type) !T {
-        return unpackMap(self.reader, self.allocator, T);
+        return unpackMapAt(self.reader, self.allocator, T, self.depth);
     }
 
     pub fn readMapInto(self: Unpacker, map: anytype) !void {
-        return unpackMapInto(self.reader, self.allocator, map);
+        return unpackMapIntoAt(self.reader, self.allocator, map, self.depth);
     }
 
     pub fn readStruct(self: Unpacker, comptime T: type) !T {
-        return unpackStruct(self.reader, self.allocator, T);
+        return unpackStructAt(self.reader, self.allocator, T, self.depth);
     }
 
     pub fn readUnion(self: Unpacker, comptime T: type) !T {
-        return unpackUnion(self.reader, self.allocator, T);
+        return unpackUnionAt(self.reader, self.allocator, T, self.depth);
     }
 
     pub fn readEnum(self: Unpacker, comptime T: type) !T {
@@ -231,7 +249,7 @@ pub const Unpacker = struct {
     }
 
     pub fn read(self: Unpacker, comptime T: type) !T {
-        return unpackAny(self.reader, self.allocator, T);
+        return unpackAnyAt(self.reader, self.allocator, T, self.depth);
     }
 };
 
@@ -269,17 +287,19 @@ pub const SliceDecodeError = error{
     UnknownField,
     /// A field with no default and no optional type was absent.
     MissingField,
+    /// The same field appeared twice in one map.
+    DuplicateField,
     /// A string or binary did not have exactly as many bytes as the
     /// fixed-size array it was being decoded into.
     LengthMismatch,
+    /// Nesting deeper than `max_depth`.
+    DepthLimitExceeded,
     /// A number did not name any tag of the destination enum.
     InvalidEnumTag,
     /// A map did not name any variant of the destination union.
     UnknownUnionVariant,
     /// An `as_tagged` union map did not start with its tag field.
     MissingUnionTag,
-    /// An `.as_tagged` union variant that is neither `void` nor a struct.
-    TaggedUnionUnsupportedFieldType,
     OutOfMemory,
 };
 
@@ -429,6 +449,70 @@ test "0xc1 is a SyntaxError" {
 test "a value of the wrong kind is UnexpectedToken" {
     try std.testing.expectError(error.UnexpectedToken, decodeFromSliceLeaky(u8, null, "\xa1a", .{}));
     try std.testing.expectError(error.UnexpectedToken, decodeFromSliceLeaky(u8, null, "\xc0", .{}));
+}
+
+test "a key that appears twice is DuplicateField" {
+    const Message = struct { a: u8 };
+    try std.testing.expectError(error.DuplicateField, decodeFromSliceLeaky(Message, null, "\x82\xa1a\x01\xa1a\x02", .{}));
+}
+
+test "nesting deeper than max_depth is DepthLimitExceeded" {
+    const Node = struct { next: ?*@This() = null };
+    const link = "\x81\xa4next";
+    var buffer: [max_depth * link.len + 1]u8 = undefined;
+    for (0..max_depth) |i| @memcpy(buffer[i * link.len ..][0..link.len], link);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // max_depth + 1 nodes, the innermost an empty map.
+    buffer[buffer.len - 1] = 0x80;
+    try std.testing.expectError(error.DepthLimitExceeded, decodeFromSliceLeaky(Node, arena.allocator(), &buffer, .{}));
+
+    // max_depth nodes.
+    const fits = buffer[0 .. (max_depth - 1) * link.len + 1];
+    fits[fits.len - 1] = 0x80;
+    _ = try decodeFromSliceLeaky(Node, arena.allocator(), fits, .{});
+}
+
+test "a custom msgpackRead counts toward max_depth" {
+    const Nested = struct {
+        levels: u32,
+
+        pub fn msgpackRead(u: Unpacker) anyerror!@This() {
+            if (try u.readMapHeader(u32) == 0) return .{ .levels = 1 };
+            _ = try u.readInt(u8);
+            const inner = try u.read(@This());
+            return .{ .levels = inner.levels + 1 };
+        }
+    };
+    // {0: {0: ... {}}}, max_depth + 1 maps, read one per msgpackRead.
+    const link = "\x81\x00";
+    var buffer: [max_depth * link.len + 1]u8 = undefined;
+    for (0..max_depth) |i| @memcpy(buffer[i * link.len ..][0..link.len], link);
+    buffer[buffer.len - 1] = 0x80;
+    var reader = std.Io.Reader.fixed(&buffer);
+    try std.testing.expectError(error.DepthLimitExceeded, unpackAny(&reader, NoAllocator.allocator(), Nested));
+
+    reader = std.Io.Reader.fixed(buffer[link.len..]);
+    try std.testing.expectEqual(max_depth, (try unpackAny(&reader, NoAllocator.allocator(), Nested)).levels);
+}
+
+test "a skipped value counts toward max_depth" {
+    const Message = struct {
+        pub fn msgpackFormat() StructFormat {
+            return .{ .as_map = .{ .key = .field_name, .skip_unknown_fields = true } };
+        }
+    };
+    // {"x": [[...[nil]...]]}, with max_depth arrays inside the map.
+    var buffer: [3 + max_depth + 1]u8 = undefined;
+    @memcpy(buffer[0..3], "\x81\xa1x");
+    @memset(buffer[3..], 0x91);
+    buffer[buffer.len - 1] = 0xc0;
+    try std.testing.expectError(error.DepthLimitExceeded, decodeFromSliceLeaky(Message, null, &buffer, .{}));
+
+    // One array fewer.
+    buffer[buffer.len - 2] = 0xc0;
+    _ = try decodeFromSliceLeaky(Message, null, buffer[0 .. buffer.len - 1], .{});
 }
 
 test "bytes after the message are TrailingData unless allow_trailing_data is set" {

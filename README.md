@@ -84,6 +84,10 @@ alike: `error.SyntaxError` for bytes that are not MessagePack, `error.Unexpected
 value of the wrong kind for the type, `error.UnexpectedEndOfInput` for a message cut short, and so
 on. `msgpack.SliceDecodeError` lists them all.
 
+Nesting deeper than `msgpack.max_depth` (256) levels, counting the values skipped by
+`skip_unknown_fields`, fails with `error.DepthLimitExceeded`, and a map that names the same field
+twice fails with `error.DuplicateField`.
+
 The encoded message will use field names as keys to encode the message. In order to generate more compact messages, you can change the format to use field indexes:
 
 ```zig

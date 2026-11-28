@@ -1,5 +1,6 @@
 const std = @import("std");
 const mem = std.mem;
+const max_depth = @import("msgpack.zig").max_depth;
 
 pub fn NonOptional(comptime T: type) type {
     const type_info = @typeInfo(T);
@@ -128,6 +129,13 @@ pub fn packHeaderAndInt(noalias writer: *std.Io.Writer, header: u8, comptime T: 
     buf[0] = header;
     std.mem.writeInt(T, buf[1..], value, .big);
     return writeAllSlow(writer, &buf);
+}
+
+/// The depth inside a container that is itself nested `depth` containers deep,
+/// or `error.DepthLimitExceeded` past `max_depth`.
+pub fn nest(depth: u16) error{DepthLimitExceeded}!u16 {
+    if (depth >= max_depth) return error.DepthLimitExceeded;
+    return depth + 1;
 }
 
 var no_allocator_dummy: u8 = 0;

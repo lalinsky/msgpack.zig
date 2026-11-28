@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
+- `max_depth`, 256 as in json.zig: decoding fails with `error.DepthLimitExceeded` when values nest deeper than that, including values stepped over by `skipAny` and `skip_unknown_fields`
 
 ### Changed
 - `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
@@ -24,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `InvalidTaggedUnionFieldCount` is `MissingUnionTag` for an empty map and `UnknownField` for a `void` variant with more entries than its tag, unless `skip_unknown_fields` is set, which now steps over them
   - A string of the wrong length for a `[N]u8` is `LengthMismatch`
   - A struct or union map, or a struct encoded as an array, with more than 65535 entries is no longer `IntegerOverflow`; its entries are read like any other, so the error is the one they cause, such as `UnexpectedToken` for an array with the wrong number of items
+- A map that names the same struct field twice fails with `error.DuplicateField`, instead of the last value winning
+- Encoding or decoding an `.as_tagged` union with a variant that is neither `void` nor a struct is a compile error, instead of `error.TaggedUnionUnsupportedFieldType` at runtime
 
 ## [0.10.0] - 2026-10-26
 

@@ -2,20 +2,41 @@ const std = @import("std");
 const hdrs = @import("headers.zig");
 
 const takeInt = @import("utils.zig").takeInt;
+const max_depth = @import("msgpack.zig").max_depth;
 
-/// Discards exactly one complete msgpack value from the reader, however deeply
-/// nested, without materialising any of it. Used to step over map entries a
-/// struct has no field for.
-///
-/// Iterative rather than recursive: a container adds its children to a running
-/// count instead of nesting a call, so deeply nested input costs no stack. The
-/// count saturates, and any value large enough to matter runs the reader out of
-/// bytes long before it could wrap.
+/// Discards exactly one complete msgpack value from the reader without
+/// materialising any of it. Used to step over map entries a struct has no
+/// field for.
 pub fn skipAny(reader: *std.Io.Reader) !void {
-    var remaining: u64 = 1;
-    while (remaining > 0) {
-        remaining -= 1;
+    return skipAnyAt(reader, 0);
+}
+
+/// `skipAny` for a value inside `depth` enclosing containers. Nesting is
+/// tracked in a fixed array rather than by recursion, so it costs the same
+/// stack however deep the value goes.
+pub fn skipAnyAt(reader: *std.Io.Reader, depth: u16) !void {
+    // Items still to skip at each level below the starting value: values of
+    // an array, entries of a map. An entry is two values, so `value_due` marks
+    // a map level whose key has been skipped and whose value has not.
+    var remaining: [max_depth + 1]u32 = undefined;
+    var is_map: std.bit_set.StaticBitSet(max_depth + 1) = .empty;
+    var value_due: std.bit_set.StaticBitSet(max_depth + 1) = .empty;
+    var level: usize = 0;
+    remaining[0] = 1;
+    while (true) {
+        if (value_due.isSet(level)) {
+            value_due.unset(level);
+        } else if (remaining[level] == 0) {
+            if (level == 0) return;
+            level -= 1;
+            continue;
+        } else {
+            remaining[level] -= 1;
+            if (is_map.isSet(level)) value_due.set(level);
+        }
         const header = try reader.takeByte();
+        var count: u32 = undefined;
+        var map = false;
         switch (header) {
             // Values carried entirely in the header byte.
             hdrs.POSITIVE_FIXINT_MIN...hdrs.POSITIVE_FIXINT_MAX,
@@ -23,41 +44,100 @@ pub fn skipAny(reader: *std.Io.Reader) !void {
             hdrs.NIL,
             hdrs.FALSE,
             hdrs.TRUE,
-            => {},
+            => continue,
 
             // Fixed-width payloads.
-            hdrs.UINT8, hdrs.INT8 => try reader.discardAll(1),
-            hdrs.UINT16, hdrs.INT16 => try reader.discardAll(2),
-            hdrs.UINT32, hdrs.INT32, hdrs.FLOAT32 => try reader.discardAll(4),
-            hdrs.UINT64, hdrs.INT64, hdrs.FLOAT64 => try reader.discardAll(8),
+            hdrs.UINT8, hdrs.INT8 => {
+                try reader.discardAll(1);
+                continue;
+            },
+            hdrs.UINT16, hdrs.INT16 => {
+                try reader.discardAll(2);
+                continue;
+            },
+            hdrs.UINT32, hdrs.INT32, hdrs.FLOAT32 => {
+                try reader.discardAll(4);
+                continue;
+            },
+            hdrs.UINT64, hdrs.INT64, hdrs.FLOAT64 => {
+                try reader.discardAll(8);
+                continue;
+            },
 
             // Length-prefixed byte payloads.
-            hdrs.FIXSTR_MIN...hdrs.FIXSTR_MAX => try reader.discardAll(header - hdrs.FIXSTR_MIN),
-            hdrs.STR8, hdrs.BIN8 => try reader.discardAll(try takeInt(reader, u8)),
-            hdrs.STR16, hdrs.BIN16 => try reader.discardAll(try takeInt(reader, u16)),
-            hdrs.STR32, hdrs.BIN32 => try reader.discardAll64(try takeInt(reader, u32)),
+            hdrs.FIXSTR_MIN...hdrs.FIXSTR_MAX => {
+                try reader.discardAll(header - hdrs.FIXSTR_MIN);
+                continue;
+            },
+            hdrs.STR8, hdrs.BIN8 => {
+                try reader.discardAll(try takeInt(reader, u8));
+                continue;
+            },
+            hdrs.STR16, hdrs.BIN16 => {
+                try reader.discardAll(try takeInt(reader, u16));
+                continue;
+            },
+            hdrs.STR32, hdrs.BIN32 => {
+                try reader.discardAll64(try takeInt(reader, u32));
+                continue;
+            },
 
             // Extension types: a one-byte type tag followed by the payload.
-            hdrs.FIXEXT1 => try reader.discardAll(1 + 1),
-            hdrs.FIXEXT2 => try reader.discardAll(1 + 2),
-            hdrs.FIXEXT4 => try reader.discardAll(1 + 4),
-            hdrs.FIXEXT8 => try reader.discardAll(1 + 8),
-            hdrs.FIXEXT16 => try reader.discardAll(1 + 16),
-            hdrs.EXT8 => try reader.discardAll(1 + @as(usize, try takeInt(reader, u8))),
-            hdrs.EXT16 => try reader.discardAll(1 + @as(usize, try takeInt(reader, u16))),
-            hdrs.EXT32 => try reader.discardAll64(1 + @as(u64, try takeInt(reader, u32))),
+            hdrs.FIXEXT1 => {
+                try reader.discardAll(1 + 1);
+                continue;
+            },
+            hdrs.FIXEXT2 => {
+                try reader.discardAll(1 + 2);
+                continue;
+            },
+            hdrs.FIXEXT4 => {
+                try reader.discardAll(1 + 4);
+                continue;
+            },
+            hdrs.FIXEXT8 => {
+                try reader.discardAll(1 + 8);
+                continue;
+            },
+            hdrs.FIXEXT16 => {
+                try reader.discardAll(1 + 16);
+                continue;
+            },
+            hdrs.EXT8 => {
+                try reader.discardAll(1 + @as(usize, try takeInt(reader, u8)));
+                continue;
+            },
+            hdrs.EXT16 => {
+                try reader.discardAll(1 + @as(usize, try takeInt(reader, u16)));
+                continue;
+            },
+            hdrs.EXT32 => {
+                try reader.discardAll64(1 + @as(u64, try takeInt(reader, u32)));
+                continue;
+            },
 
-            // Containers: queue the child values instead of recursing.
-            hdrs.FIXARRAY_MIN...hdrs.FIXARRAY_MAX => remaining +|= header - hdrs.FIXARRAY_MIN,
-            hdrs.ARRAY16 => remaining +|= try takeInt(reader, u16),
-            hdrs.ARRAY32 => remaining +|= try takeInt(reader, u32),
-            hdrs.FIXMAP_MIN...hdrs.FIXMAP_MAX => remaining +|= 2 * @as(u64, header - hdrs.FIXMAP_MIN),
-            hdrs.MAP16 => remaining +|= 2 * @as(u64, try takeInt(reader, u16)),
-            hdrs.MAP32 => remaining +|= 2 * @as(u64, try takeInt(reader, u32)),
+            hdrs.FIXARRAY_MIN...hdrs.FIXARRAY_MAX => count = header - hdrs.FIXARRAY_MIN,
+            hdrs.ARRAY16 => count = try takeInt(reader, u16),
+            hdrs.ARRAY32 => count = try takeInt(reader, u32),
+            hdrs.FIXMAP_MIN...hdrs.FIXMAP_MAX => {
+                count = header - hdrs.FIXMAP_MIN;
+                map = true;
+            },
+            hdrs.MAP16 => {
+                count = try takeInt(reader, u16);
+                map = true;
+            },
+            hdrs.MAP32 => {
+                count = try takeInt(reader, u32);
+                map = true;
+            },
 
-            // 0xc1 is not assigned by the msgpack spec.
-            else => return error.SyntaxError,
+            hdrs.NEVER_USED => return error.SyntaxError,
         }
+        if (depth + level >= max_depth) return error.DepthLimitExceeded;
+        level += 1;
+        remaining[level] = count;
+        is_map.setValue(level, map);
     }
 }
 
@@ -188,13 +268,18 @@ test "skipAny: unassigned header byte is rejected" {
     try std.testing.expectError(error.SyntaxError, skipAny(&reader));
 }
 
-test "skipAny: deep nesting does not grow the stack" {
-    // 10k nested single-element arrays, then a nil at the bottom.
-    var encoding: [10_001]u8 = undefined;
-    @memset(encoding[0..10_000], 0x91);
-    encoding[10_000] = 0xc0;
+test "skipAny: nesting up to max_depth, and no deeper" {
+    // Nested single-element arrays with a nil at the bottom.
+    var encoding: [max_depth + 2]u8 = undefined;
+    @memset(&encoding, 0x91);
 
-    var reader = std.Io.Reader.fixed(&encoding);
+    encoding[max_depth] = 0xc0;
+    var reader = std.Io.Reader.fixed(encoding[0 .. max_depth + 1]);
     try skipAny(&reader);
     try std.testing.expectEqual(0, reader.bufferedLen());
+
+    encoding[max_depth] = 0x91;
+    encoding[max_depth + 1] = 0xc0;
+    reader = std.Io.Reader.fixed(&encoding);
+    try std.testing.expectError(error.DepthLimitExceeded, skipAny(&reader));
 }

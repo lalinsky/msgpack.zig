@@ -24,7 +24,8 @@ const packArrayHeader = @import("array.zig").packArrayHeader;
 const unpackArrayHeader = @import("array.zig").unpackArrayHeader;
 
 const packAny = @import("any.zig").packAny;
-const unpackAny = @import("any.zig").unpackAny;
+const unpackAnyAt = @import("any.zig").unpackAnyAt;
+const nest = @import("utils.zig").nest;
 
 const unpackStructAsMap = @import("struct.zig").unpackStructAsMap;
 const unpackStructFromMapBody = @import("struct.zig").unpackStructFromMapBody;
@@ -124,7 +125,8 @@ pub fn packUnionAsTagged(writer: *std.Io.Writer, comptime T: type, value: T, com
                     try packAny(writer, @field(field_value, struct_field.name));
                 }
             } else if (field.type != void) {
-                return error.TaggedUnionUnsupportedFieldType;
+                @compileError("msgpack: as_tagged needs a struct or void payload, but " ++
+                    @typeName(T) ++ "." ++ field.name ++ " is " ++ @typeName(field.type));
             }
 
             return;
@@ -152,7 +154,7 @@ pub fn packUnion(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: 
     }
 }
 
-pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsMapOptions) !T {
+pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsMapOptions, depth: u16) !T {
     const len = if (@typeInfo(T) == .optional)
         try unpackMapHeader(reader, ?u32) orelse return null
     else
@@ -160,6 +162,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
 
     if (len == 0) return error.UnknownUnionVariant;
     if (len > 1) return error.UnexpectedToken;
+    const inner = try nest(depth);
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
@@ -171,7 +174,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
             const field_index = try unpackInt(reader, u16);
             inline for (fields, 0..) |field, i| {
                 if (field_index == i) {
-                    const value = try unpackAny(reader, allocator, field.type);
+                    const value = try unpackAnyAt(reader, allocator, field.type, inner);
                     result = @unionInit(Type, field.name, value);
                     break;
                 }
@@ -183,7 +186,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
             const field_name = try unpackStringBorrowed(reader);
             inline for (fields) |field| {
                 if (eqlLiteral(field.name, field_name)) {
-                    const value = try unpackAny(reader, allocator, field.type);
+                    const value = try unpackAnyAt(reader, allocator, field.type, inner);
                     result = @unionInit(Type, field.name, value);
                     break;
                 }
@@ -195,7 +198,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
             const field_name = try unpackStringBorrowed(reader);
             inline for (fields) |field| {
                 if (std.mem.startsWith(u8, field.name, strPrefix(field_name, prefix))) {
-                    const value = try unpackAny(reader, allocator, field.type);
+                    const value = try unpackAnyAt(reader, allocator, field.type, inner);
                     result = @unionInit(Type, field.name, value);
                     break;
                 }
@@ -208,7 +211,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
     return result;
 }
 
-pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsTaggedOptions) !T {
+pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsTaggedOptions, depth: u16) !T {
     const len = if (@typeInfo(T) == .optional)
         try unpackMapHeader(reader, ?u32) orelse return null
     else
@@ -217,6 +220,7 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
     if (len == 0) {
         return error.MissingUnionTag;
     }
+    const inner = try nest(depth);
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
@@ -263,13 +267,14 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
             };
             if (field.type == void) {
                 // Any entry after the tag is an unknown field of an empty struct.
-                _ = try unpackStructFromMapBody(reader, allocator, struct {}, len - 1, struct_opts);
+                _ = try unpackStructFromMapBody(reader, allocator, struct {}, len - 1, struct_opts, inner);
                 return @unionInit(Type, field.name, {});
             } else if (field_type_info == .@"struct") {
-                const struct_value = try unpackStructFromMapBody(reader, allocator, field.type, len - 1, struct_opts);
+                const struct_value = try unpackStructFromMapBody(reader, allocator, field.type, len - 1, struct_opts, inner);
                 return @unionInit(Type, field.name, struct_value);
             } else {
-                return error.TaggedUnionUnsupportedFieldType;
+                @compileError("msgpack: as_tagged needs a struct or void payload, but " ++
+                    @typeName(Type) ++ "." ++ field.name ++ " is " ++ @typeName(field.type));
             }
         }
     }
@@ -278,15 +283,19 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
 }
 
 pub fn unpackUnion(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
+    return unpackUnionAt(reader, allocator, T, 0);
+}
+
+pub fn unpackUnionAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
     const Type = NonOptional(T);
 
     const format = comptime if (std.meta.hasFn(Type, "msgpackFormat")) Type.msgpackFormat() else default_union_format;
     switch (format) {
         .as_map => |opts| {
-            return try unpackUnionAsMap(reader, allocator, T, opts);
+            return try unpackUnionAsMap(reader, allocator, T, opts, depth);
         },
         .as_tagged => |opts| {
-            return try unpackUnionAsTagged(reader, allocator, T, opts);
+            return try unpackUnionAsTagged(reader, allocator, T, opts, depth);
         },
     }
 }
