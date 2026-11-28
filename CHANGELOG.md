@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
+
+### Changed
+- `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
+- Decoding fails with `error.TrailingData` when bytes follow the message, instead of ignoring them. Pass `.{ .allow_trailing_data = true }` to read a stream of messages
+
 ## [0.10.0] - 2026-10-26
 
 ### Added

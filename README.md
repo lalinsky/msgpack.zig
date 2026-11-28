@@ -51,7 +51,7 @@ try msgpack.encode(Message{
     .age = 20,
 }, &buffer.writer);
 
-const decoded = try msgpack.decodeFromSlice(Message, allocator, buffer.written());
+const decoded = try msgpack.decodeFromSlice(Message, allocator, buffer.written(), .{});
 defer decoded.deinit();
 
 std.debug.assert(std.mem.eql(u8, decoded.value.name, "John"));
@@ -67,11 +67,16 @@ so there is nothing to deinit, and it avoids a second arena inside your own:
 var arena = std.heap.ArenaAllocator.init(allocator);
 defer arena.deinit();
 
-const message = try msgpack.decodeFromSliceLeaky(Message, arena.allocator(), buffer.written());
+const message = try msgpack.decodeFromSliceLeaky(Message, arena.allocator(), buffer.written(), .{});
 ```
 
-`decodeLeaky` is the same for a reader. In a loop, reuse one arena and `reset(.retain_capacity)`
-between messages; the arena then stops going back to its backing allocator entirely.
+`decodeLeaky` is the same for a reader.
+
+The last argument is `msgpack.DecodeOptions`. A decode reads one message, and anything after it is
+`error.TrailingData`. To read a stream of messages, pass `.{ .allow_trailing_data = true }`: the
+decode stops after the message and leaves the reader there, so the next decode reads the next one.
+In a loop, reuse one arena and `reset(.retain_capacity)` between messages; the arena then stops
+going back to its backing allocator entirely.
 
 The encoded message will use field names as keys to encode the message. In order to generate more compact messages, you can change the format to use field indexes:
 
