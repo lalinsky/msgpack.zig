@@ -20,7 +20,7 @@ const String = @import("string.zig").String;
 const Binary = @import("binary.zig").Binary;
 
 const packArray = @import("array.zig").packArray;
-const unpackArray = @import("array.zig").unpackArray;
+const unpackArrayAt = @import("array.zig").unpackArrayAt;
 const unpackFixedArray = @import("array.zig").unpackFixedArray;
 
 const unpackNullIfPresent = @import("null.zig").unpackNullIfPresent;
@@ -28,10 +28,10 @@ const DecodeError = @import("msgpack.zig").DecodeError;
 const isOptional = @import("utils.zig").isOptional;
 
 const packStruct = @import("struct.zig").packStruct;
-const unpackStruct = @import("struct.zig").unpackStruct;
+const unpackStructAt = @import("struct.zig").unpackStructAt;
 
 const packUnion = @import("union.zig").packUnion;
-const unpackUnion = @import("union.zig").unpackUnion;
+const unpackUnionAt = @import("union.zig").unpackUnionAt;
 
 const packEnum = @import("enum.zig").packEnum;
 const unpackEnum = @import("enum.zig").unpackEnum;
@@ -108,25 +108,30 @@ pub fn packAny(writer: *std.Io.Writer, value: anytype) !void {
 /// than testing for nil here and stripping it — that would read the header
 /// twice and leave each leaf's own nil handling unused.
 pub fn unpackAny(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
+    return unpackAnyAt(reader, allocator, T, 0);
+}
+
+/// `unpackAny` for a value inside `depth` enclosing containers.
+pub fn unpackAnyAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
     switch (@typeInfo(NonOptional(T))) {
         .void => return unpackNull(reader),
         .bool => return unpackBool(reader, T),
         .int => return unpackInt(reader, T),
         .float => return unpackFloat(reader, T),
-        .@"struct" => return unpackStruct(reader, allocator, T),
-        .@"union" => return unpackUnion(reader, allocator, T),
+        .@"struct" => return unpackStructAt(reader, allocator, T, depth),
+        .@"union" => return unpackUnionAt(reader, allocator, T, depth),
         .@"enum" => return unpackEnum(reader, T),
-        .array => return unpackFixedArray(reader, allocator, T),
+        .array => return unpackFixedArray(reader, allocator, T, depth),
         .pointer => |ptr_info| {
             if (ptr_info.size == .slice) {
                 if (isString(T)) {
                     return unpackStringValue(reader, allocator, T);
                 } else {
-                    return unpackArray(reader, allocator, T);
+                    return unpackArrayAt(reader, allocator, T, depth);
                 }
             } else if (ptr_info.size == .one) {
-                if (comptime isContainer(ptr_info.child)) return unpackPointerToContainer(reader, allocator, T);
-                return unpackPointer(reader, allocator, T);
+                if (comptime isContainer(ptr_info.child)) return unpackPointerToContainer(reader, allocator, T, depth);
+                return unpackPointer(reader, allocator, T, depth);
             }
         },
         else => {},
@@ -137,7 +142,7 @@ pub fn unpackAny(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime 
 /// A struct or union reached through a pointer may be recursive, holding a
 /// pointer to its own type. Its inferred error set would then depend on itself,
 /// which Zig rejects as a dependency loop, so the recursion through such a
-/// pointer goes through a function with an explicit error set: `DecodeError`
+/// pointer goes through a function with an explicit error set: `UnpackError`
 /// for unpacking, and `anyerror` for packing, which has no explicit set yet.
 fn isContainer(comptime T: type) bool {
     return switch (@typeInfo(T)) {
@@ -150,19 +155,23 @@ fn packPointee(writer: *std.Io.Writer, value: anytype) anyerror!void {
     return packAny(writer, value.*);
 }
 
-fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) DecodeError!T {
-    return unpackPointer(reader, allocator, T);
+/// `DecodeError` with the reader's own `EndOfStream`, which only the decode
+/// functions turn into `UnexpectedEndOfInput`.
+const UnpackError = DecodeError || error{EndOfStream};
+
+fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) UnpackError!T {
+    return unpackPointer(reader, allocator, T, depth);
 }
 
 /// Allocates the pointee and unpacks into it. This is what recursive types
 /// need, such as a node that holds an optional pointer to another node.
-fn unpackPointer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
+fn unpackPointer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
     if (isOptional(T) and try unpackNullIfPresent(reader)) return null;
 
     const Child = @typeInfo(NonOptional(T)).pointer.child;
     const ptr = try allocator.create(Child);
     errdefer allocator.destroy(ptr);
-    ptr.* = try unpackAny(reader, allocator, Child);
+    ptr.* = try unpackAnyAt(reader, allocator, Child, depth);
     return ptr;
 }
 
@@ -405,6 +414,10 @@ test "packAny/unpackAny: recursive struct through an optional pointer" {
     try std.testing.expectEqual(1, head.value);
     try std.testing.expectEqual(2, head.next.?.value);
     try std.testing.expectEqual(null, head.next.?.next);
+
+    // Cut short inside the pointee: still the reader's own error here.
+    reader = std.Io.Reader.fixed(writer.buffered()[0 .. writer.buffered().len - 1]);
+    try std.testing.expectError(error.EndOfStream, unpackAny(&reader, arena.allocator(), Node));
 }
 
 test "packAny/unpackAny: String struct" {
@@ -459,6 +472,6 @@ test "unpackAny: a non-optional receiving nil still errors" {
     const packed_nil = [_]u8{0xc0};
     inline for (.{ u32, bool, f64 }) |T| {
         var reader = std.Io.Reader.fixed(&packed_nil);
-        try std.testing.expectError(error.Null, unpackAny(&reader, std.testing.allocator, T));
+        try std.testing.expectError(error.UnexpectedToken, unpackAny(&reader, std.testing.allocator, T));
     }
 }

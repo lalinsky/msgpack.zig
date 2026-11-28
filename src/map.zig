@@ -13,7 +13,8 @@ const packHeaderAndInt = @import("utils.zig").packHeaderAndInt;
 const unpackIntValue = @import("int.zig").unpackIntValue;
 
 const packAny = @import("any.zig").packAny;
-const unpackAny = @import("any.zig").unpackAny;
+const unpackAnyAt = @import("any.zig").unpackAnyAt;
+const nest = @import("utils.zig").nest;
 
 pub fn sizeOfPackedMapHeader(len: usize) !usize {
     if (len <= hdrs.FIXMAP_MAX - hdrs.FIXMAP_MIN) {
@@ -70,19 +71,28 @@ pub fn packMap(writer: *std.Io.Writer, value_or_maybe_null: anytype) !void {
 }
 
 pub fn unpackMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
+    return unpackMapAt(reader, allocator, T, 0);
+}
+
+pub fn unpackMapAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
     const is_managed = @hasField(T, "unmanaged");
 
     var map: T = if (is_managed) T.init(allocator) else .{};
     errdefer if (is_managed) map.deinit() else map.deinit(allocator);
 
-    try unpackMapInto(reader, allocator, &map);
+    try unpackMapIntoAt(reader, allocator, &map, depth);
 
     return map;
 }
 
 pub fn unpackMapInto(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: anytype) !void {
+    return unpackMapIntoAt(reader, allocator, map, 0);
+}
+
+pub fn unpackMapIntoAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: anytype, depth: u16) !void {
     const T = std.meta.Child(@TypeOf(map));
     const len = try unpackMapHeader(reader, T.Size);
+    const inner = try nest(depth);
 
     if (@hasField(T, "unmanaged")) {
         try map.ensureTotalCapacity(len);
@@ -92,8 +102,8 @@ pub fn unpackMapInto(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: 
 
     for (0..len) |_| {
         var kv: T.KV = undefined;
-        kv.key = try unpackAny(reader, allocator, @TypeOf(kv.key));
-        kv.value = try unpackAny(reader, allocator, @TypeOf(kv.value));
+        kv.key = try unpackAnyAt(reader, allocator, @TypeOf(kv.key), inner);
+        kv.value = try unpackAnyAt(reader, allocator, @TypeOf(kv.value), inner);
         map.putAssumeCapacity(kv.key, kv.value);
     }
 }

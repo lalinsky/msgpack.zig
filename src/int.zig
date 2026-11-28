@@ -153,7 +153,7 @@ pub fn unpackShortIntValue(header: u8, min_value: u8, max_value: u8, comptime Ta
     if (value >= std.math.minInt(TargetType) and value <= std.math.maxInt(TargetType)) {
         return @intCast(value);
     }
-    return error.IntegerOverflow;
+    return error.Overflow;
 }
 
 pub fn unpackIntValue(reader: *std.Io.Reader, comptime SourceType: type, comptime TargetType: type) !TargetType {
@@ -168,7 +168,7 @@ pub fn unpackIntValue(reader: *std.Io.Reader, comptime SourceType: type, comptim
     if (value >= std.math.minInt(TargetType) and value <= std.math.maxInt(TargetType)) {
         return @intCast(value);
     }
-    return error.IntegerOverflow;
+    return error.Overflow;
 }
 
 pub fn unpackInt(reader: *std.Io.Reader, comptime T: type) !T {
@@ -188,7 +188,7 @@ pub fn unpackInt(reader: *std.Io.Reader, comptime T: type) !T {
         } else if (value >= 0) {
             return @intCast(value);
         }
-        return error.IntegerOverflow;
+        return error.Overflow;
     }
 
     switch (header) {
@@ -210,7 +210,7 @@ fn expectIntOrOverflow(comptime T: type, expected: anytype, reader: *std.Io.Read
     if (should_fit) {
         try std.testing.expectEqual(expected, try unpackInt(reader, T));
     } else {
-        try std.testing.expectError(error.IntegerOverflow, unpackInt(reader, T));
+        try std.testing.expectError(error.Overflow, unpackInt(reader, T));
     }
 }
 
@@ -236,7 +236,7 @@ test "readInt: negative fixint" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.signedness == .unsigned) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(-32, try unpackInt(&reader, T));
         }
@@ -259,7 +259,7 @@ test "readInt: uint16" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 16 or (info.bits == 16 and info.signedness == .signed)) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(0xffff, try unpackInt(&reader, T));
         }
@@ -272,7 +272,7 @@ test "readInt: uint32" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 32 or (info.bits == 32 and info.signedness == .signed)) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(0xffffffff, try unpackInt(&reader, T));
         }
@@ -285,7 +285,7 @@ test "readInt: uint64" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 64 or (info.bits == 64 and info.signedness == .signed)) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(0xffffffffffffffff, try unpackInt(&reader, T));
         }
@@ -298,7 +298,7 @@ test "readInt: negative int8" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.signedness == .unsigned or info.bits < 8) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(-128, try unpackInt(&reader, T));
         }
@@ -311,7 +311,7 @@ test "readInt: positive int8" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 7) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(127, try unpackInt(&reader, T));
         }
@@ -324,7 +324,7 @@ test "readInt: negative int16" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.signedness == .unsigned or info.bits < 16) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(-32768, try unpackInt(&reader, T));
         }
@@ -337,7 +337,7 @@ test "readInt: positive int16" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 15) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(32767, try unpackInt(&reader, T));
         }
@@ -350,7 +350,7 @@ test "readInt: negative int32" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.signedness == .unsigned or info.bits < 32) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(-2147483648, try unpackInt(&reader, T));
         }
@@ -363,7 +363,7 @@ test "readInt: positive int32" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 31) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(2147483647, try unpackInt(&reader, T));
         }
@@ -376,7 +376,7 @@ test "readInt: negative int64" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.signedness == .unsigned or info.bits < 64) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(-9223372036854775808, try unpackInt(&reader, T));
         }
@@ -389,7 +389,7 @@ test "readInt: positive int64" {
         var reader = std.Io.Reader.fixed(&buffer);
         const info = @typeInfo(T).int;
         if (info.bits < 63) {
-            try std.testing.expectError(error.IntegerOverflow, unpackInt(&reader, T));
+            try std.testing.expectError(error.Overflow, unpackInt(&reader, T));
         } else {
             try std.testing.expectEqual(9223372036854775807, try unpackInt(&reader, T));
         }
