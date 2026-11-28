@@ -270,6 +270,8 @@ pub const SliceDecodeError = error{
     InvalidTagField,
     /// An `.as_tagged` union variant that is neither `void` nor a struct.
     TaggedUnionUnsupportedFieldType,
+    /// Bytes followed the message, and `allow_trailing_data` was not set.
+    TrailingData,
     OutOfMemory,
 };
 
@@ -283,7 +285,16 @@ pub const DecodeError = SliceDecodeError || error{
     ReaderBufferTooSmall,
 };
 
-pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader) DecodeError!Decoded(T) {
+/// Options for one whole decode.
+pub const DecodeOptions = struct {
+    /// Stop after the message instead of failing with `error.TrailingData`
+    /// when anything follows it. The reader is left right after the message,
+    /// so the next decode from it reads the next one, which is how a stream
+    /// of messages is read.
+    allow_trailing_data: bool = false,
+};
+
+pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader, options: DecodeOptions) DecodeError!Decoded(T) {
     var parsed = Decoded(T){
         .arena = try allocator.create(ArenaAllocator),
         .value = undefined,
@@ -292,23 +303,35 @@ pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader) De
     parsed.arena.* = ArenaAllocator.init(allocator);
     errdefer parsed.arena.deinit();
 
-    parsed.value = try decodeLeaky(T, parsed.arena.allocator(), reader);
+    parsed.value = try decodeLeaky(T, parsed.arena.allocator(), reader, options);
 
     return parsed;
 }
 
-pub fn decodeLeaky(comptime T: type, allocator: ?Allocator, reader: *std.Io.Reader) DecodeError!T {
-    return try unpacker(reader, allocator).read(T);
+pub fn decodeLeaky(comptime T: type, allocator: ?Allocator, reader: *std.Io.Reader, options: DecodeOptions) DecodeError!T {
+    const value = try unpacker(reader, allocator).read(T);
+    if (!options.allow_trailing_data) try endOfMessage(reader);
+    return value;
 }
 
-pub fn decodeFromSlice(comptime T: type, allocator: Allocator, data: []const u8) SliceDecodeError!Decoded(T) {
+pub fn decodeFromSlice(comptime T: type, allocator: Allocator, data: []const u8, options: DecodeOptions) SliceDecodeError!Decoded(T) {
     var reader = std.Io.Reader.fixed(data);
-    return decode(T, allocator, &reader) catch |err| return sliceError(err);
+    return decode(T, allocator, &reader, options) catch |err| return sliceError(err);
 }
 
-pub fn decodeFromSliceLeaky(comptime T: type, allocator: ?Allocator, data: []const u8) SliceDecodeError!T {
+pub fn decodeFromSliceLeaky(comptime T: type, allocator: ?Allocator, data: []const u8, options: DecodeOptions) SliceDecodeError!T {
     var reader = std.Io.Reader.fixed(data);
-    return decodeLeaky(T, allocator, &reader) catch |err| return sliceError(err);
+    return decodeLeaky(T, allocator, &reader, options) catch |err| return sliceError(err);
+}
+
+/// Fails with `error.TrailingData` unless the reader has nothing left.
+fn endOfMessage(reader: *std.Io.Reader) DecodeError!void {
+    if (reader.bufferedLen() != 0) return error.TrailingData;
+    reader.fillMore() catch |err| switch (err) {
+        error.EndOfStream => return,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    if (reader.bufferedLen() != 0) return error.TrailingData;
 }
 
 /// A reader over a slice cannot fail, and its buffer is the whole slice, so
@@ -373,24 +396,42 @@ test "a slice that ends before its message is EndOfStream" {
     var buffer: [64]u8 = undefined;
     const encoded = try encodeToBuffer(Message{ .id = 0x1_0000_0000, .name = "hello" }, &buffer);
 
-    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, ""));
+    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, "", .{}));
     // Cut inside the name, and inside the id.
     for ([_]usize{ encoded.len - 2, 8 }) |len| {
-        try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, encoded[0..len]));
-        try std.testing.expectError(error.EndOfStream, decodeFromSlice(Message, std.testing.allocator, encoded[0..len]));
+        try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, encoded[0..len], .{}));
+        try std.testing.expectError(error.EndOfStream, decodeFromSlice(Message, std.testing.allocator, encoded[0..len], .{}));
     }
     var int_buffer: [16]u8 = undefined;
     // A slice shorter than the integer it is cut inside used to be reported
     // as the reader's buffer being too small, when the buffer of a slice is
     // the whole slice.
     const int = try encodeToBuffer(@as(u64, 0x1_0000_0000), &int_buffer);
-    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(u64, null, int[0..5]));
+    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(u64, null, int[0..5], .{}));
+}
+
+test "bytes after the message are TrailingData unless allow_trailing_data is set" {
+    const Message = struct { a: u8 };
+    // {"a": 1}, then one more byte.
+    const data = "\x81\xa1a\x01\x02";
+
+    try std.testing.expectError(error.TrailingData, decodeFromSliceLeaky(Message, null, data, .{}));
+    try std.testing.expectError(error.TrailingData, decodeFromSlice(Message, std.testing.allocator, data, .{}));
+    var reader = std.Io.Reader.fixed(data);
+    try std.testing.expectError(error.TrailingData, decodeLeaky(Message, null, &reader, .{}));
+
+    const value = try decodeFromSliceLeaky(Message, null, data, .{ .allow_trailing_data = true });
+    try std.testing.expectEqual(1, value.a);
+    reader = std.Io.Reader.fixed(data);
+    _ = try decodeLeaky(Message, null, &reader, .{ .allow_trailing_data = true });
+    // The reader is left right after the message.
+    try std.testing.expectEqual(2, try decodeLeaky(u8, null, &reader, .{}));
 }
 
 test "a reader that fails is ReadFailed, not a malformed message" {
     var buffer: [16]u8 = undefined;
     var reader: std.Io.Reader = .{ .vtable = std.Io.Reader.failing.vtable, .buffer = &buffer, .seek = 0, .end = 0 };
-    try std.testing.expectError(error.ReadFailed, decodeLeaky(u32, null, &reader));
+    try std.testing.expectError(error.ReadFailed, decodeLeaky(u32, null, &reader, .{}));
 }
 
 test "reading a sequence of messages: a clean end, and a message cut short" {
@@ -408,7 +449,7 @@ test "reading a sequence of messages: a clean end, and a message cut short" {
                 else => |e| break e,
             };
             // From here a message has begun, and has to be all there.
-            _ = decodeLeaky(Message, null, &reader) catch |err| break err;
+            _ = decodeLeaky(Message, null, &reader, .{ .allow_trailing_data = true }) catch |err| break err;
             count += 1;
         };
         try std.testing.expectEqual(2, count);
@@ -430,7 +471,7 @@ test "decode a recursive type" {
     defer aw.deinit();
     try encode(Node{ .value = 1, .next = &tail }, &aw.writer);
 
-    const decoded = try decodeFromSlice(Node, std.testing.allocator, aw.written());
+    const decoded = try decodeFromSlice(Node, std.testing.allocator, aw.written(), .{});
     defer decoded.deinit();
     try std.testing.expectEqual(1, decoded.value.value);
     try std.testing.expectEqual(2, decoded.value.next.?.value);
@@ -449,7 +490,7 @@ test "decode from a streaming reader whose buffer holds the largest value" {
     for ([_]usize{ 8, 9, 16, 64 }) |buffer_len| {
         var buffer: [64]u8 = undefined;
         var trickle = TrickleReader.init(buffer[0..buffer_len], bytes);
-        const decoded = try decodeLeaky(Numeric, std.testing.allocator, &trickle.reader);
+        const decoded = try decodeLeaky(Numeric, std.testing.allocator, &trickle.reader, .{});
         try std.testing.expectEqualDeep(value, decoded);
     }
 }
@@ -474,7 +515,7 @@ test "decode numbers from a streaming reader whose buffer is smaller than them" 
     for ([_]usize{ 1, 2, 4, 7 }) |buffer_len| {
         var buffer: [8]u8 = undefined;
         var trickle = TrickleReader.init(buffer[0..buffer_len], bytes);
-        const decoded = try decodeLeaky(Numeric, std.testing.allocator, &trickle.reader);
+        const decoded = try decodeLeaky(Numeric, std.testing.allocator, &trickle.reader, .{});
         try std.testing.expectEqualDeep(value, decoded);
     }
 }
@@ -494,14 +535,14 @@ test "decode a key too long for the reader buffer errors, never panics" {
         var trickle = TrickleReader.init(&buffer, bytes);
         try std.testing.expectError(
             error.ReaderBufferTooSmall,
-            decodeLeaky(LongKey, std.testing.allocator, &trickle.reader),
+            decodeLeaky(LongKey, std.testing.allocator, &trickle.reader, .{}),
         );
     }
 
     {
         var buffer: [64]u8 = undefined;
         var trickle = TrickleReader.init(&buffer, bytes);
-        const decoded = try decodeLeaky(LongKey, std.testing.allocator, &trickle.reader);
+        const decoded = try decodeLeaky(LongKey, std.testing.allocator, &trickle.reader, .{});
         try std.testing.expectEqualDeep(value, decoded);
     }
 }
@@ -521,7 +562,7 @@ test "decode a string value larger than the reader buffer" {
     for ([_]usize{ 16, 33, 64 }) |buffer_len| {
         var buffer: [64]u8 = undefined;
         var trickle = TrickleReader.init(buffer[0..buffer_len], bytes);
-        const decoded = try decodeLeaky(Msg, std.testing.allocator, &trickle.reader);
+        const decoded = try decodeLeaky(Msg, std.testing.allocator, &trickle.reader, .{});
         defer std.testing.allocator.free(decoded.s);
         try std.testing.expectEqualStrings(long, decoded.s);
     }
@@ -646,7 +687,7 @@ test "encode/decode" {
         .age = 20,
     }, &aw.writer);
 
-    const decoded = try decodeFromSlice(Message, std.testing.allocator, aw.written());
+    const decoded = try decodeFromSlice(Message, std.testing.allocator, aw.written(), .{});
     defer decoded.deinit();
 
     try std.testing.expectEqualStrings("John", decoded.value.name);
@@ -664,7 +705,7 @@ test "encode/decode enum" {
 
         try encode(Status.active, &aw.writer);
 
-        const decoded = try decodeFromSlice(Status, std.testing.allocator, aw.written());
+        const decoded = try decodeFromSlice(Status, std.testing.allocator, aw.written(), .{});
         defer decoded.deinit();
 
         try std.testing.expectEqual(Status.active, decoded.value);
@@ -677,7 +718,7 @@ test "encode/decode enum" {
 
         try encode(PlainEnum.bar, &aw.writer);
 
-        const decoded = try decodeFromSlice(PlainEnum, std.testing.allocator, aw.written());
+        const decoded = try decodeFromSlice(PlainEnum, std.testing.allocator, aw.written(), .{});
         defer decoded.deinit();
 
         try std.testing.expectEqual(PlainEnum.bar, decoded.value);
@@ -690,7 +731,7 @@ test "encode/decode enum" {
 
         try encode(@as(?Status, null), &aw.writer);
 
-        const decoded = try decodeFromSlice(?Status, std.testing.allocator, aw.written());
+        const decoded = try decodeFromSlice(?Status, std.testing.allocator, aw.written(), .{});
         defer decoded.deinit();
 
         try std.testing.expectEqual(@as(?Status, null), decoded.value);
@@ -703,7 +744,7 @@ test "encode/decode enum" {
 
         try encode(@as(?Status, .pending), &aw.writer);
 
-        const decoded = try decodeFromSlice(?Status, std.testing.allocator, aw.written());
+        const decoded = try decodeFromSlice(?Status, std.testing.allocator, aw.written(), .{});
         defer decoded.deinit();
 
         try std.testing.expectEqual(@as(?Status, .pending), decoded.value);
@@ -749,7 +790,7 @@ test "custom msgpackWrite/msgpackRead using writeArray and readArray" {
     var items = [_]u32{ 1, 2, 3 };
     try encode(Message{ .items = &items }, &aw.writer);
 
-    const decoded = try decodeFromSlice(Message, std.testing.allocator, aw.written());
+    const decoded = try decodeFromSlice(Message, std.testing.allocator, aw.written(), .{});
     defer decoded.deinit();
 
     try std.testing.expectEqualSlices(u32, &items, decoded.value.items);
