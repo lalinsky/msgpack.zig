@@ -326,12 +326,11 @@ pub fn decodeFromSliceLeaky(comptime T: type, allocator: ?Allocator, data: []con
 
 /// Fails with `error.TrailingData` unless the reader has nothing left.
 fn endOfMessage(reader: *std.Io.Reader) DecodeError!void {
-    if (reader.bufferedLen() != 0) return error.TrailingData;
-    reader.fillMore() catch |err| switch (err) {
+    _ = reader.peekByte() catch |err| switch (err) {
         error.EndOfStream => return,
         error.ReadFailed => return error.ReadFailed,
     };
-    if (reader.bufferedLen() != 0) return error.TrailingData;
+    return error.TrailingData;
 }
 
 /// A reader over a slice cannot fail, and its buffer is the whole slice, so
@@ -426,6 +425,36 @@ test "bytes after the message are TrailingData unless allow_trailing_data is set
     _ = try decodeLeaky(Message, null, &reader, .{ .allow_trailing_data = true });
     // The reader is left right after the message.
     try std.testing.expectEqual(2, try decodeLeaky(u8, null, &reader, .{}));
+}
+
+test "TrailingData through a reader that reads nothing before the trailing byte" {
+    const Gappy = struct {
+        reader: std.Io.Reader,
+        data: []const u8,
+        pos: usize = 0,
+        gap_done: bool = false,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.pos == self.data.len) return error.EndOfStream;
+            // After the message, one read that produces nothing.
+            if (self.pos == self.data.len - 1 and !self.gap_done) {
+                self.gap_done = true;
+                return 0;
+            }
+            if (!limit.nonzero()) return 0;
+            try w.writeByte(self.data[self.pos]);
+            self.pos += 1;
+            return 1;
+        }
+    };
+    var buffer: [8]u8 = undefined;
+    // {"a": 1}, then one more byte.
+    var gappy: Gappy = .{
+        .reader = .{ .vtable = &.{ .stream = Gappy.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+        .data = "\x81\xa1a\x01\x02",
+    };
+    try std.testing.expectError(error.TrailingData, decodeLeaky(struct { a: u8 }, null, &gappy.reader, .{}));
 }
 
 test "a reader that fails is ReadFailed, not a malformed message" {
