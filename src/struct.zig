@@ -43,7 +43,7 @@ pub const StructAsMapOptions = struct {
     omit_nulls: bool = true,
     omit_defaults: bool = false,
     /// Step over map entries whose key matches no field, instead of failing
-    /// with `error.UnknownStructField`. Lets a decoder read messages from a
+    /// with `error.UnknownField`. Lets a decoder read messages from a
     /// newer encoder that added fields. Missing fields are already tolerated
     /// unconditionally, via defaults and optionals.
     skip_unknown_fields: bool = false,
@@ -164,7 +164,7 @@ pub fn packStruct(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null:
     }
 }
 
-pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, field_count: u16, comptime opts: StructAsMapOptions) !T {
+pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, field_count: u32, comptime opts: StructAsMapOptions) !T {
     const Type = NonOptional(T);
     const fields = comptime compat.structFields(Type);
     const FieldEnum = std.meta.FieldEnum(Type);
@@ -185,7 +185,7 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
                         break;
                     }
                 } else {
-                    if (!opts.skip_unknown_fields) return error.UnknownStructField;
+                    if (!opts.skip_unknown_fields) return error.UnknownField;
                     try skipAny(reader);
                 }
             },
@@ -198,7 +198,7 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
                         break;
                     }
                 } else {
-                    if (!opts.skip_unknown_fields) return error.UnknownStructField;
+                    if (!opts.skip_unknown_fields) return error.UnknownField;
                     try skipAny(reader);
                 }
             },
@@ -211,7 +211,7 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
                         break;
                     }
                 } else {
-                    if (!opts.skip_unknown_fields) return error.UnknownStructField;
+                    if (!opts.skip_unknown_fields) return error.UnknownField;
                     try skipAny(reader);
                 }
             },
@@ -225,7 +225,7 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
                         break;
                     }
                 } else {
-                    if (!opts.skip_unknown_fields) return error.UnknownStructField;
+                    if (!opts.skip_unknown_fields) return error.UnknownField;
                     try skipAny(reader);
                 }
             },
@@ -245,7 +245,7 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
     }
 
     if (fields_seen.count() != fields.len) {
-        return error.MissingStructFields;
+        return error.MissingField;
     }
 
     return result;
@@ -253,24 +253,24 @@ pub fn unpackStructFromMapBody(reader: *std.Io.Reader, allocator: std.mem.Alloca
 
 pub fn unpackStructAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: StructAsMapOptions) !T {
     const len = if (@typeInfo(T) == .optional)
-        try unpackMapHeader(reader, ?u16) orelse return null
+        try unpackMapHeader(reader, ?u32) orelse return null
     else
-        try unpackMapHeader(reader, u16);
+        try unpackMapHeader(reader, u32);
 
     return unpackStructFromMapBody(reader, allocator, T, len, opts);
 }
 
 pub fn unpackStructAsArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: StructAsArrayOptions) !T {
     const len = if (@typeInfo(T) == .optional)
-        try unpackArrayHeader(reader, ?u16) orelse return null
+        try unpackArrayHeader(reader, ?u32) orelse return null
     else
-        try unpackArrayHeader(reader, u16);
+        try unpackArrayHeader(reader, u32);
 
     const Type = NonOptional(T);
     const fields = comptime compat.structFields(Type);
 
     if (len != fields.len) {
-        return error.InvalidFormat;
+        return error.UnexpectedToken;
     }
 
     var result: Type = undefined;
@@ -424,7 +424,7 @@ test "readStruct: non-optional custom reader still rejects nil" {
     const packed_nil = [_]u8{0xc0};
     var reader = std.Io.Reader.fixed(&packed_nil);
     try std.testing.expectError(
-        error.Null,
+        error.UnexpectedToken,
         unpackStruct(&reader, std.testing.allocator, Msg),
     );
 }
@@ -704,7 +704,7 @@ test "readStruct: missing field" {
     };
     var reader = std.Io.Reader.fixed(&buffer);
     const value = unpackStruct(&reader, NoAllocator.allocator(), Msg);
-    try std.testing.expectError(error.MissingStructFields, value);
+    try std.testing.expectError(error.MissingField, value);
 }
 
 test "writeStruct: optional struct field with null default" {
@@ -773,7 +773,7 @@ test "readStruct: unknown fields are rejected by default" {
     };
     var reader = std.Io.Reader.fixed(&buffer);
     try std.testing.expectError(
-        error.UnknownStructField,
+        error.UnknownField,
         unpackStruct(&reader, NoAllocator.allocator(), Msg),
     );
 }
@@ -914,7 +914,20 @@ test "readStruct: skipping an unknown field does not satisfy a missing one" {
     };
     var reader = std.Io.Reader.fixed(&buffer);
     try std.testing.expectError(
-        error.MissingStructFields,
+        error.MissingField,
         unpackStruct(&reader, NoAllocator.allocator(), Msg),
     );
+}
+
+test "readStruct: an array with more items than a u16 is UnexpectedToken" {
+    const Msg = struct {
+        a: u8,
+
+        pub fn msgpackFormat() StructFormat {
+            return .{ .as_array = .{} };
+        }
+    };
+    // array32 header for 70000 items
+    var reader = std.Io.Reader.fixed("\xdd\x00\x01\x11\x70\x01");
+    try std.testing.expectError(error.UnexpectedToken, unpackStruct(&reader, NoAllocator.allocator(), Msg));
 }

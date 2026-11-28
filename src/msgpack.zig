@@ -249,29 +249,37 @@ pub fn encode(value: anytype, writer: *std.Io.Writer) !void {
 
 pub const Decoded = std.json.Parsed;
 
-/// What decoding a message from a slice can fail with.
+/// What decoding a message from a slice can fail with. The names follow
+/// `std.json` where it has the same case.
 pub const SliceDecodeError = error{
-    /// The message was not all there: the input ended before it did, or
-    /// before it began.
-    EndOfStream,
-    /// Bytes that are not MessagePack, or not the kind of value the
-    /// destination type expects.
-    InvalidFormat,
-    /// A number that does not fit the destination type.
-    IntegerOverflow,
-    /// A nil where the destination type is not optional.
-    Null,
-    InvalidEnumTag,
-    UnknownStructField,
-    MissingStructFields,
-    UnknownUnionField,
-    InvalidUnionFieldCount,
-    InvalidTaggedUnionFieldCount,
-    InvalidTagField,
-    /// An `.as_tagged` union variant that is neither `void` nor a struct.
-    TaggedUnionUnsupportedFieldType,
+    /// Bytes that are not MessagePack at all, such as the unassigned 0xc1.
+    SyntaxError,
+    /// A well-formed value of the wrong kind for the destination type: a nil
+    /// where the type is not optional, a string where a number belongs, or an
+    /// array with the wrong number of items for a fixed-size one.
+    UnexpectedToken,
+    /// The input ended in the middle of the message, or before it began.
+    UnexpectedEndOfInput,
     /// Bytes followed the message, and `allow_trailing_data` was not set.
     TrailingData,
+    /// The number is well-formed but does not fit the destination type.
+    Overflow,
+    /// A map key that matches no field, when the type did not opt into
+    /// `skip_unknown_fields`.
+    UnknownField,
+    /// A field with no default and no optional type was absent.
+    MissingField,
+    /// A string or binary did not have exactly as many bytes as the
+    /// fixed-size array it was being decoded into.
+    LengthMismatch,
+    /// A number did not name any tag of the destination enum.
+    InvalidEnumTag,
+    /// A map did not name any variant of the destination union.
+    UnknownUnionVariant,
+    /// An `as_tagged` union map did not start with its tag field.
+    MissingUnionTag,
+    /// An `.as_tagged` union variant that is neither `void` nor a struct.
+    TaggedUnionUnsupportedFieldType,
     OutOfMemory,
 };
 
@@ -309,7 +317,11 @@ pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader, op
 }
 
 pub fn decodeLeaky(comptime T: type, allocator: ?Allocator, reader: *std.Io.Reader, options: DecodeOptions) DecodeError!T {
-    const value = try unpacker(reader, allocator).read(T);
+    // The reader's `EndOfStream` mid-message is the message being cut short.
+    const value = unpacker(reader, allocator).read(T) catch |err| switch (err) {
+        error.EndOfStream => return error.UnexpectedEndOfInput,
+        else => |e| return e,
+    };
     if (!options.allow_trailing_data) try endOfMessage(reader);
     return value;
 }
@@ -338,7 +350,7 @@ fn endOfMessage(reader: *std.Io.Reader) DecodeError!void {
 fn sliceError(err: DecodeError) SliceDecodeError {
     return switch (err) {
         error.ReadFailed => unreachable,
-        error.ReaderBufferTooSmall => error.EndOfStream,
+        error.ReaderBufferTooSmall => error.UnexpectedEndOfInput,
         else => |e| e,
     };
 }
@@ -390,23 +402,33 @@ fn encodeToBuffer(value: anytype, buffer: []u8) ![]const u8 {
     return writer.buffered();
 }
 
-test "a slice that ends before its message is EndOfStream" {
+test "a slice that ends before its message is UnexpectedEndOfInput" {
     const Message = struct { id: u64, name: []const u8 };
     var buffer: [64]u8 = undefined;
     const encoded = try encodeToBuffer(Message{ .id = 0x1_0000_0000, .name = "hello" }, &buffer);
 
-    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, "", .{}));
+    try std.testing.expectError(error.UnexpectedEndOfInput, decodeFromSliceLeaky(Message, std.testing.allocator, "", .{}));
     // Cut inside the name, and inside the id.
     for ([_]usize{ encoded.len - 2, 8 }) |len| {
-        try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(Message, std.testing.allocator, encoded[0..len], .{}));
-        try std.testing.expectError(error.EndOfStream, decodeFromSlice(Message, std.testing.allocator, encoded[0..len], .{}));
+        try std.testing.expectError(error.UnexpectedEndOfInput, decodeFromSliceLeaky(Message, std.testing.allocator, encoded[0..len], .{}));
+        try std.testing.expectError(error.UnexpectedEndOfInput, decodeFromSlice(Message, std.testing.allocator, encoded[0..len], .{}));
     }
     var int_buffer: [16]u8 = undefined;
     // A slice shorter than the integer it is cut inside used to be reported
     // as the reader's buffer being too small, when the buffer of a slice is
     // the whole slice.
     const int = try encodeToBuffer(@as(u64, 0x1_0000_0000), &int_buffer);
-    try std.testing.expectError(error.EndOfStream, decodeFromSliceLeaky(u64, null, int[0..5], .{}));
+    try std.testing.expectError(error.UnexpectedEndOfInput, decodeFromSliceLeaky(u64, null, int[0..5], .{}));
+}
+
+test "0xc1 is a SyntaxError" {
+    try std.testing.expectError(error.SyntaxError, decodeFromSliceLeaky(u8, null, "\xc1", .{}));
+    try std.testing.expectError(error.SyntaxError, decodeFromSliceLeaky(struct { a: u8 }, null, "\x81\xa1a\xc1", .{}));
+}
+
+test "a value of the wrong kind is UnexpectedToken" {
+    try std.testing.expectError(error.UnexpectedToken, decodeFromSliceLeaky(u8, null, "\xa1a", .{}));
+    try std.testing.expectError(error.UnexpectedToken, decodeFromSliceLeaky(u8, null, "\xc0", .{}));
 }
 
 test "bytes after the message are TrailingData unless allow_trailing_data is set" {
@@ -485,7 +507,7 @@ test "reading a sequence of messages: a clean end, and a message cut short" {
         if (data.len == 8) {
             try result;
         } else {
-            try std.testing.expectError(error.EndOfStream, result);
+            try std.testing.expectError(error.UnexpectedEndOfInput, result);
         }
     }
 }

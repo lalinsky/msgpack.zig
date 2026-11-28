@@ -7,6 +7,8 @@ pub const FIXARRAY_MAX = 0x9f;
 pub const FIXSTR_MIN = 0xa0;
 pub const FIXSTR_MAX = 0xbf;
 pub const NIL = 0xc0;
+/// Unassigned by the MessagePack spec; never valid.
+pub const NEVER_USED = 0xc1;
 pub const FALSE = 0xc2;
 pub const TRUE = 0xc3;
 pub const BIN8 = 0xc4;

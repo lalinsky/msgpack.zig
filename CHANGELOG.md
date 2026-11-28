@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
 - Decoding fails with `error.TrailingData` when bytes follow the message, instead of ignoring them. Pass `.{ .allow_trailing_data = true }` to read a stream of messages
+- Decoding errors are renamed to follow `std.json` and match json.zig; update any `catch` or `switch` that names them:
+  - `EndOfStream` is `UnexpectedEndOfInput` when returned from `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`
+  - `InvalidFormat` is split: `SyntaxError` for bytes that are not MessagePack, such as the unassigned 0xc1, and `UnexpectedToken` for a valid value of the wrong kind for the type, such as a string where an integer belongs, or an array of the wrong length for a fixed-size array or a struct encoded as an array
+  - `Null` is `UnexpectedToken`
+  - `IntegerOverflow` is `Overflow`
+  - `UnknownStructField` is `UnknownField`, and `MissingStructFields` is `MissingField`
+  - `UnknownUnionField` is `UnknownUnionVariant`, and `InvalidTagField` is `MissingUnionTag`, which is also what an `.as_tagged` union map whose first key is not a string now fails with
+  - `InvalidUnionFieldCount` is `UnknownUnionVariant` for an empty map and `UnexpectedToken` for a map with more than one entry
+  - `InvalidTaggedUnionFieldCount` is `MissingUnionTag` for an empty map and `UnknownField` for a `void` variant with more entries than its tag, unless `skip_unknown_fields` is set, which now steps over them
+  - A string of the wrong length for a `[N]u8` is `LengthMismatch`
+  - A struct or union map, or a struct encoded as an array, with more than 65535 entries is no longer `IntegerOverflow`; its entries are read like any other, so the error is the one they cause, such as `UnexpectedToken` for an array with the wrong number of items
 
 ## [0.10.0] - 2026-10-26
 

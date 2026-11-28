@@ -95,7 +95,7 @@ pub fn unpackFixedArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
         try unpackHeader(reader, ?u32) orelse return null
     else
         try unpackHeader(reader, u32);
-    if (len != info.len) return error.InvalidFormat;
+    if (len != info.len) return if (info.child == u8) error.LengthMismatch else error.UnexpectedToken;
 
     var result: NonOptional(T) = undefined;
     if (info.child == u8) {
@@ -182,7 +182,12 @@ test "unpackFixedArray: null" {
 test "unpackFixedArray: wrong length" {
     const packed_two = [_]u8{ 0x92, 0x01, 0x02 };
     var reader = std.Io.Reader.fixed(&packed_two);
-    try std.testing.expectError(error.InvalidFormat, unpackFixedArray(&reader, std.testing.allocator, [3]u32));
+    try std.testing.expectError(error.UnexpectedToken, unpackFixedArray(&reader, std.testing.allocator, [3]u32));
+}
+
+test "unpackFixedArray: string of the wrong length" {
+    var reader = std.Io.Reader.fixed("\xa2ab");
+    try std.testing.expectError(error.LengthMismatch, unpackFixedArray(&reader, std.testing.allocator, [3]u8));
 }
 
 test "sizeOfPackedArrayHeader: array16 boundary" {

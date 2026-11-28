@@ -137,7 +137,7 @@ pub fn unpackAny(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime 
 /// A struct or union reached through a pointer may be recursive, holding a
 /// pointer to its own type. Its inferred error set would then depend on itself,
 /// which Zig rejects as a dependency loop, so the recursion through such a
-/// pointer goes through a function with an explicit error set: `DecodeError`
+/// pointer goes through a function with an explicit error set: `UnpackError`
 /// for unpacking, and `anyerror` for packing, which has no explicit set yet.
 fn isContainer(comptime T: type) bool {
     return switch (@typeInfo(T)) {
@@ -150,7 +150,11 @@ fn packPointee(writer: *std.Io.Writer, value: anytype) anyerror!void {
     return packAny(writer, value.*);
 }
 
-fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) DecodeError!T {
+/// `DecodeError` with the reader's own `EndOfStream`, which only the decode
+/// functions turn into `UnexpectedEndOfInput`.
+const UnpackError = DecodeError || error{EndOfStream};
+
+fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) UnpackError!T {
     return unpackPointer(reader, allocator, T);
 }
 
@@ -405,6 +409,10 @@ test "packAny/unpackAny: recursive struct through an optional pointer" {
     try std.testing.expectEqual(1, head.value);
     try std.testing.expectEqual(2, head.next.?.value);
     try std.testing.expectEqual(null, head.next.?.next);
+
+    // Cut short inside the pointee: still the reader's own error here.
+    reader = std.Io.Reader.fixed(writer.buffered()[0 .. writer.buffered().len - 1]);
+    try std.testing.expectError(error.EndOfStream, unpackAny(&reader, arena.allocator(), Node));
 }
 
 test "packAny/unpackAny: String struct" {
@@ -459,6 +467,6 @@ test "unpackAny: a non-optional receiving nil still errors" {
     const packed_nil = [_]u8{0xc0};
     inline for (.{ u32, bool, f64 }) |T| {
         var reader = std.Io.Reader.fixed(&packed_nil);
-        try std.testing.expectError(error.Null, unpackAny(&reader, std.testing.allocator, T));
+        try std.testing.expectError(error.UnexpectedToken, unpackAny(&reader, std.testing.allocator, T));
     }
 }

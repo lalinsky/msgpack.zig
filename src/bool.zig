@@ -88,12 +88,12 @@ test "unpackBool: null into optional" {
 
 test "unpackBool: null into non-optional" {
     var reader = std.Io.Reader.fixed(&packed_null);
-    try std.testing.expectError(error.Null, unpackBool(&reader, bool));
+    try std.testing.expectError(error.UnexpectedToken, unpackBool(&reader, bool));
 }
 
 test "unpackBool: wrong type" {
     var reader = std.Io.Reader.fixed(&packed_zero);
-    try std.testing.expectError(error.InvalidFormat, unpackBool(&reader, bool));
+    try std.testing.expectError(error.UnexpectedToken, unpackBool(&reader, bool));
 }
 
 test "getBoolSize" {

@@ -56,7 +56,7 @@ pub fn skipAny(reader: *std.Io.Reader) !void {
             hdrs.MAP32 => remaining +|= 2 * @as(u64, try takeInt(reader, u32)),
 
             // 0xc1 is not assigned by the msgpack spec.
-            else => return error.InvalidFormat,
+            else => return error.SyntaxError,
         }
     }
 }
@@ -185,7 +185,7 @@ test "skipAny: truncated input reports end of stream" {
 test "skipAny: unassigned header byte is rejected" {
     const encoding = [_]u8{0xc1};
     var reader = std.Io.Reader.fixed(&encoding);
-    try std.testing.expectError(error.InvalidFormat, skipAny(&reader));
+    try std.testing.expectError(error.SyntaxError, skipAny(&reader));
 }
 
 test "skipAny: deep nesting does not grow the stack" {

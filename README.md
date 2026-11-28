@@ -78,6 +78,12 @@ decode stops after the message and leaves the reader there, so the next decode r
 In a loop, reuse one arena and `reset(.retain_capacity)` between messages; the arena then stops
 going back to its backing allocator entirely.
 
+Decoding errors take their names from `std.json` wherever it has the same case, and are the same
+as [json.zig](https://github.com/lalinsky/json.zig)'s, so code handling both formats can treat them
+alike: `error.SyntaxError` for bytes that are not MessagePack, `error.UnexpectedToken` for a valid
+value of the wrong kind for the type, `error.UnexpectedEndOfInput` for a message cut short, and so
+on. `msgpack.SliceDecodeError` lists them all.
+
 The encoded message will use field names as keys to encode the message. In order to generate more compact messages, you can change the format to use field indexes:
 
 ```zig

@@ -154,13 +154,12 @@ pub fn packUnion(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: 
 
 pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsMapOptions) !T {
     const len = if (@typeInfo(T) == .optional)
-        try unpackMapHeader(reader, ?u16) orelse return null
+        try unpackMapHeader(reader, ?u32) orelse return null
     else
-        try unpackMapHeader(reader, u16);
+        try unpackMapHeader(reader, u32);
 
-    if (len != 1) {
-        return error.InvalidUnionFieldCount;
-    }
+    if (len == 0) return error.UnknownUnionVariant;
+    if (len > 1) return error.UnexpectedToken;
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
@@ -177,7 +176,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
                     break;
                 }
             } else {
-                return error.UnknownUnionField;
+                return error.UnknownUnionVariant;
             }
         },
         .field_name => {
@@ -189,7 +188,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
                     break;
                 }
             } else {
-                return error.UnknownUnionField;
+                return error.UnknownUnionVariant;
             }
         },
         .field_name_prefix => |prefix| {
@@ -201,7 +200,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
                     break;
                 }
             } else {
-                return error.UnknownUnionField;
+                return error.UnknownUnionVariant;
             }
         },
     }
@@ -211,20 +210,23 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
 
 pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsTaggedOptions) !T {
     const len = if (@typeInfo(T) == .optional)
-        try unpackMapHeader(reader, ?u16) orelse return null
+        try unpackMapHeader(reader, ?u32) orelse return null
     else
-        try unpackMapHeader(reader, u16);
+        try unpackMapHeader(reader, u32);
 
     if (len == 0) {
-        return error.InvalidTaggedUnionFieldCount;
+        return error.MissingUnionTag;
     }
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
 
-    const tag_field_name = try unpackStringBorrowed(reader);
+    const tag_field_name = unpackStringBorrowed(reader) catch |err| switch (err) {
+        error.UnexpectedToken => return error.MissingUnionTag,
+        else => |e| return e,
+    };
     if (!eqlLiteral(opts.tag_field, tag_field_name)) {
-        return error.InvalidTagField;
+        return error.MissingUnionTag;
     }
 
     var union_field_index: ?usize = null;
@@ -255,16 +257,15 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
         if (is_match) {
             const field_type_info = @typeInfo(field.type);
 
+            const struct_opts = StructAsMapOptions{
+                .key = .field_name,
+                .skip_unknown_fields = opts.skip_unknown_fields,
+            };
             if (field.type == void) {
-                if (len != 1) {
-                    return error.InvalidTaggedUnionFieldCount;
-                }
+                // Any entry after the tag is an unknown field of an empty struct.
+                _ = try unpackStructFromMapBody(reader, allocator, struct {}, len - 1, struct_opts);
                 return @unionInit(Type, field.name, {});
             } else if (field_type_info == .@"struct") {
-                const struct_opts = StructAsMapOptions{
-                    .key = .field_name,
-                    .skip_unknown_fields = opts.skip_unknown_fields,
-                };
                 const struct_value = try unpackStructFromMapBody(reader, allocator, field.type, len - 1, struct_opts);
                 return @unionInit(Type, field.name, struct_value);
             } else {
@@ -273,7 +274,7 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
         }
     }
 
-    return error.UnknownUnionField;
+    return error.UnknownUnionVariant;
 }
 
 pub fn unpackUnion(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
@@ -389,6 +390,13 @@ test "readUnion: void field" {
     try std.testing.expectEqual(msg2, value);
 }
 
+test "readUnion: a map with no entry or more than one" {
+    var empty = std.Io.Reader.fixed("\x80");
+    try std.testing.expectError(error.UnknownUnionVariant, unpackUnion(&empty, NoAllocator.allocator(), Msg1));
+    var two = std.Io.Reader.fixed("\x82\xa1a\x01\xa1b\x02");
+    try std.testing.expectError(error.UnexpectedToken, unpackUnion(&two, NoAllocator.allocator(), Msg1));
+}
+
 const Msg3 = union(enum) {
     get: struct { key: u32 },
     put: struct { key: u32, val: u64 },
@@ -496,9 +504,15 @@ test "readUnion: as_tagged rejects unknown variant fields by default" {
     };
     var reader = std.Io.Reader.fixed(&buffer);
     try std.testing.expectError(
-        error.UnknownStructField,
+        error.UnknownField,
         unpackUnion(&reader, NoAllocator.allocator(), Msg),
     );
+}
+
+test "readUnion: as_tagged with a first key that is not a string" {
+    // {1: "get"}
+    var reader = std.Io.Reader.fixed("\x81\x01\xa3get");
+    try std.testing.expectError(error.MissingUnionTag, unpackUnion(&reader, NoAllocator.allocator(), Msg3));
 }
 
 test "readUnion: as_tagged skip_unknown_fields steps over extra variant fields" {
@@ -524,6 +538,30 @@ test "readUnion: as_tagged skip_unknown_fields steps over extra variant fields" 
     try std.testing.expectEqual(@as(u32, 42), value.get.key);
 }
 
+test "readUnion: as_tagged void variant with extra entries" {
+    const Msg = union(enum) {
+        ping,
+
+        pub fn msgpackFormat() UnionFormat {
+            return .{ .as_tagged = .{} };
+        }
+    };
+    const SkipMsg = union(enum) {
+        ping,
+
+        pub fn msgpackFormat() UnionFormat {
+            return .{ .as_tagged = .{ .skip_unknown_fields = true } };
+        }
+    };
+    // {"type": "ping", "z": [1, 2]}
+    const buffer = "\x82\xa4type\xa4ping\xa1z\x92\x01\x02";
+    var reader = std.Io.Reader.fixed(buffer);
+    try std.testing.expectError(error.UnknownField, unpackUnion(&reader, NoAllocator.allocator(), Msg));
+    reader = std.Io.Reader.fixed(buffer);
+    try std.testing.expectEqual(SkipMsg.ping, try unpackUnion(&reader, NoAllocator.allocator(), SkipMsg));
+    try std.testing.expectEqual(0, reader.bufferedLen());
+}
+
 test "readUnion: as_tagged skip_unknown_fields still requires the variant's own fields" {
     const Msg = union(enum) {
         put: struct { key: u32, val: u64 },
@@ -541,7 +579,7 @@ test "readUnion: as_tagged skip_unknown_fields still requires the variant's own 
     };
     var reader = std.Io.Reader.fixed(&buffer);
     try std.testing.expectError(
-        error.MissingStructFields,
+        error.MissingField,
         unpackUnion(&reader, NoAllocator.allocator(), Msg),
     );
 }

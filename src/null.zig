@@ -24,7 +24,8 @@ pub fn unpackNullIfPresent(reader: *std.Io.Reader) !bool {
 }
 
 pub fn unpackNull(reader: *std.Io.Reader) !void {
-    if (!try unpackNullIfPresent(reader)) return error.InvalidFormat;
+    const header = try reader.takeByte();
+    if (header != hdrs.NIL) return wrongHeader(header);
 }
 
 pub fn maybePackNull(writer: *std.Io.Writer, comptime T: type, value: T) !?NonOptional(T) {
@@ -39,11 +40,17 @@ pub fn maybePackNull(writer: *std.Io.Writer, comptime T: type, value: T) !?NonOp
     return value;
 }
 
+/// Handles a header the caller's own switch did not match: nil for an
+/// optional, and an error for anything else.
 pub fn maybeUnpackNull(header: u8, comptime T: type) !T {
-    switch (header) {
-        hdrs.NIL => return if (isOptional(T)) null else error.Null,
-        else => return error.InvalidFormat,
-    }
+    if (isOptional(T) and header == hdrs.NIL) return null;
+    return wrongHeader(header);
+}
+
+/// The error for a header that does not begin the expected kind of value.
+pub fn wrongHeader(header: u8) error{ SyntaxError, UnexpectedToken } {
+    if (header == hdrs.NEVER_USED) return error.SyntaxError;
+    return error.UnexpectedToken;
 }
 
 const packed_null = [_]u8{0xc0};
@@ -63,7 +70,7 @@ test "unpackNull" {
 
 test "unpackNull: wrong data" {
     var reader = std.Io.Reader.fixed(&packed_zero);
-    try std.testing.expectError(error.InvalidFormat, unpackNull(&reader));
+    try std.testing.expectError(error.UnexpectedToken, unpackNull(&reader));
 }
 
 test "getMaxNullSize/getNullSize" {
