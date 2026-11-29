@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const max_depth = @import("msgpack.zig").max_depth;
+const default_max_prealloc_size = @import("msgpack.zig").default_max_prealloc_size;
 
 pub fn NonOptional(comptime T: type) type {
     const type_info = @typeInfo(T);
@@ -131,11 +132,64 @@ pub fn packHeaderAndInt(noalias writer: *std.Io.Writer, header: u8, comptime T: 
     return writeAllSlow(writer, &buf);
 }
 
-/// The depth inside a container that is itself nested `depth` containers deep,
-/// or `error.DepthLimitExceeded` past `max_depth`.
-pub fn nest(depth: u16) error{DepthLimitExceeded}!u16 {
-    if (depth >= max_depth) return error.DepthLimitExceeded;
-    return depth + 1;
+/// What a decode carries down into nested values.
+pub const Context = struct {
+    /// How many containers enclose the value.
+    depth: u16 = 0,
+    /// See `DecodeOptions.max_prealloc_size`.
+    max_prealloc_size: usize = default_max_prealloc_size,
+};
+
+/// The context inside a container that is itself nested `ctx.depth`
+/// containers deep, or `error.DepthLimitExceeded` past `max_depth`.
+pub fn nest(ctx: Context) error{DepthLimitExceeded}!Context {
+    if (ctx.depth >= max_depth) return error.DepthLimitExceeded;
+    var inner = ctx;
+    inner.depth += 1;
+    return inner;
+}
+
+/// Reads `len` bytes into a new allocation. A length past
+/// `ctx.max_prealloc_size` whose bytes are not buffered yet is not trusted:
+/// the allocation grows as the bytes arrive.
+pub inline fn readBytesAlloc(reader: *std.Io.Reader, allocator: std.mem.Allocator, len: usize, ctx: Context) ![]u8 {
+    // Kept small so that it inlines into struct decoding.
+    const buffered = reader.buffered();
+    if (len <= buffered.len) {
+        @branchHint(.likely);
+        const data = try allocator.alloc(u8, len);
+        @memcpy(data, buffered[0..len]);
+        reader.toss(len);
+        return data;
+    }
+    return readBytesAllocSlow(reader, allocator, len, ctx.max_prealloc_size);
+}
+
+noinline fn readBytesAllocSlow(reader: *std.Io.Reader, allocator: std.mem.Allocator, len: usize, prealloc: usize) ![]u8 {
+    if (len <= prealloc) {
+        const data = try allocator.alloc(u8, len);
+        errdefer allocator.free(data);
+        try reader.readSliceAll(data);
+        return data;
+    }
+    var list: std.ArrayList(u8) = try .initCapacity(allocator, prealloc);
+    errdefer list.deinit(allocator);
+    while (list.items.len < len) {
+        if (list.items.len == list.capacity) try list.ensureUnusedCapacity(allocator, 1);
+        const dest = list.unusedCapacitySlice();
+        const n = @min(dest.len, len - list.items.len);
+        try reader.readSliceAll(dest[0..n]);
+        list.items.len += n;
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// The bytes `std.HashMap`-like `T` allocates for `len` entries, with its
+/// load factor, power-of-two capacity and metadata byte per slot.
+pub fn mapAllocSize(comptime T: type, len: usize) usize {
+    const wanted = std.math.add(usize, len, len / 4 + 1) catch return std.math.maxInt(usize);
+    const slots = std.math.ceilPowerOfTwo(usize, wanted) catch return std.math.maxInt(usize);
+    return std.math.mul(usize, slots, @sizeOf(T.KV) + 1) catch std.math.maxInt(usize);
 }
 
 var no_allocator_dummy: u8 = 0;

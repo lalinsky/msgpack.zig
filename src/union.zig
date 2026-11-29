@@ -26,6 +26,7 @@ const unpackArrayHeader = @import("array.zig").unpackArrayHeader;
 const packAny = @import("any.zig").packAny;
 const unpackAnyAt = @import("any.zig").unpackAnyAt;
 const nest = @import("utils.zig").nest;
+const Context = @import("utils.zig").Context;
 
 const unpackStructAsMap = @import("struct.zig").unpackStructAsMap;
 const unpackStructFromMapBody = @import("struct.zig").unpackStructFromMapBody;
@@ -154,7 +155,7 @@ pub fn packUnion(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: 
     }
 }
 
-pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsMapOptions, depth: u16) !T {
+pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsMapOptions, ctx: Context) !T {
     const len = if (@typeInfo(T) == .optional)
         try unpackMapHeader(reader, ?u32) orelse return null
     else
@@ -162,7 +163,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
 
     if (len == 0) return error.UnknownUnionVariant;
     if (len > 1) return error.UnexpectedToken;
-    const inner = try nest(depth);
+    const inner = try nest(ctx);
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
@@ -211,7 +212,7 @@ pub fn unpackUnionAsMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
     return result;
 }
 
-pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsTaggedOptions, depth: u16) !T {
+pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, comptime opts: UnionAsTaggedOptions, ctx: Context) !T {
     const len = if (@typeInfo(T) == .optional)
         try unpackMapHeader(reader, ?u32) orelse return null
     else
@@ -220,7 +221,7 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
     if (len == 0) {
         return error.MissingUnionTag;
     }
-    const inner = try nest(depth);
+    const inner = try nest(ctx);
 
     const Type = NonOptional(T);
     const fields = comptime compat.unionFields(Type);
@@ -283,19 +284,19 @@ pub fn unpackUnionAsTagged(reader: *std.Io.Reader, allocator: std.mem.Allocator,
 }
 
 pub fn unpackUnion(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
-    return unpackUnionAt(reader, allocator, T, 0);
+    return unpackUnionAt(reader, allocator, T, .{});
 }
 
-pub fn unpackUnionAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+pub fn unpackUnionAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const Type = NonOptional(T);
 
     const format = comptime if (std.meta.hasFn(Type, "msgpackFormat")) Type.msgpackFormat() else default_union_format;
     switch (format) {
         .as_map => |opts| {
-            return try unpackUnionAsMap(reader, allocator, T, opts, depth);
+            return try unpackUnionAsMap(reader, allocator, T, opts, ctx);
         },
         .as_tagged => |opts| {
-            return try unpackUnionAsTagged(reader, allocator, T, opts, depth);
+            return try unpackUnionAsTagged(reader, allocator, T, opts, ctx);
         },
     }
 }

@@ -78,6 +78,13 @@ decode stops after the message and leaves the reader there, so the next decode r
 In a loop, reuse one arena and `reset(.retain_capacity)` between messages; the arena then stops
 going back to its backing allocator entirely.
 
+A string, binary, array or map is allocated whole as soon as its length is read, as long as it
+needs at most `max_prealloc_size` bytes, 64 KiB by default. A larger one grows as its data
+arrives instead, so a short message claiming a huge value cannot make the decode allocate it.
+Strings and binary already in the reader's buffer are allocated whole at any size, which covers
+every string decoded from a slice. Raise the limit if your messages carry large arrays and you
+would rather not have them grow.
+
 Decoding errors take their names from `std.json` wherever it has the same case, and are the same
 as [json.zig](https://github.com/lalinsky/json.zig)'s, so code handling both formats can treat them
 alike: `error.SyntaxError` for bytes that are not MessagePack, `error.UnexpectedToken` for a valid

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
 - `max_depth`, 256 as in json.zig: decoding fails with `error.DepthLimitExceeded` when values nest deeper than that, including values stepped over by `skipAny` and `skip_unknown_fields`
+- `DecodeOptions.max_prealloc_size`, 64 KiB by default: the largest string, binary, array or map that is allocated whole as soon as its length is read. Larger ones grow as their data arrives. `Unpacker` has the same field
 
 ### Changed
 - `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
@@ -27,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A struct or union map, or a struct encoded as an array, with more than 65535 entries is no longer `IntegerOverflow`; its entries are read like any other, so the error is the one they cause, such as `UnexpectedToken` for an array with the wrong number of items
 - A map that names the same struct field twice fails with `error.DuplicateField`, instead of the last value winning
 - Encoding or decoding an `.as_tagged` union with a variant that is neither `void` nor a struct is a compile error, instead of `error.TaggedUnionUnsupportedFieldType` at runtime
+
+### Fixed
+- A length in the input was allocated in full before its data was read, so a 5-byte message claiming a 4 GB string made the decode allocate 4 GB. A length is now only trusted up to `max_prealloc_size`, and past it the value grows as its data arrives, so what a message can make the decode allocate is proportional to what it really carries, plus at most `max_prealloc_size` per level of nesting
 
 ## [0.10.0] - 2026-10-26
 

@@ -88,6 +88,13 @@ const unpackUnionAt = @import("union.zig").unpackUnionAt;
 /// bounded by the Zig type.
 pub const max_depth = 256;
 
+/// The default for `DecodeOptions.max_prealloc_size`.
+pub const default_max_prealloc_size = 64 * 1024;
+
+const Context = @import("utils.zig").Context;
+const unpackStringValueAt = @import("string.zig").unpackStringValueAt;
+const unpackBinaryAt = @import("binary.zig").unpackBinaryAt;
+
 pub const Packer = struct {
     writer: *std.Io.Writer,
 
@@ -168,6 +175,8 @@ pub const Unpacker = struct {
     /// level and is handed the depth below it, so nesting through it still
     /// counts toward `max_depth`.
     depth: u16 = 0,
+    /// See `DecodeOptions.max_prealloc_size`.
+    max_prealloc_size: usize = default_max_prealloc_size,
 
     pub fn init(reader: *std.Io.Reader, allocator: Allocator) Unpacker {
         return .{
@@ -197,7 +206,7 @@ pub const Unpacker = struct {
     }
 
     pub fn readString(self: Unpacker) ![]const u8 {
-        return unpackString(self.reader, self.allocator);
+        return unpackStringValueAt(self.reader, self.allocator, []u8, self.context());
     }
 
     pub fn readStringInto(self: Unpacker, buffer: []u8) ![]const u8 {
@@ -209,7 +218,7 @@ pub const Unpacker = struct {
     }
 
     pub fn readBinary(self: Unpacker) ![]const u8 {
-        return unpackBinary(self.reader, self.allocator);
+        return unpackBinaryAt(self.reader, self.allocator, self.context());
     }
 
     pub fn readBinaryInto(self: Unpacker, buffer: []u8) ![]const u8 {
@@ -217,11 +226,11 @@ pub const Unpacker = struct {
     }
 
     pub fn readArray(self: Unpacker, comptime T: type) ![]T {
-        return unpackArrayAt(self.reader, self.allocator, []T, self.depth);
+        return unpackArrayAt(self.reader, self.allocator, []T, self.context());
     }
 
     pub fn readArrayInto(self: Unpacker, comptime T: type, buffer: []T) ![]T {
-        return unpackArrayIntoAt(self.reader, self.allocator, T, buffer, self.depth);
+        return unpackArrayIntoAt(self.reader, self.allocator, T, buffer, self.context());
     }
 
     pub fn readMapHeader(self: Unpacker, comptime T: type) !T {
@@ -229,27 +238,31 @@ pub const Unpacker = struct {
     }
 
     pub fn readMap(self: Unpacker, comptime T: type) !T {
-        return unpackMapAt(self.reader, self.allocator, T, self.depth);
+        return unpackMapAt(self.reader, self.allocator, T, self.context());
     }
 
     pub fn readMapInto(self: Unpacker, map: anytype) !void {
-        return unpackMapIntoAt(self.reader, self.allocator, map, self.depth);
+        return unpackMapIntoAt(self.reader, self.allocator, map, self.context());
     }
 
     pub fn readStruct(self: Unpacker, comptime T: type) !T {
-        return unpackStructAt(self.reader, self.allocator, T, self.depth);
+        return unpackStructAt(self.reader, self.allocator, T, self.context());
     }
 
     pub fn readUnion(self: Unpacker, comptime T: type) !T {
-        return unpackUnionAt(self.reader, self.allocator, T, self.depth);
+        return unpackUnionAt(self.reader, self.allocator, T, self.context());
     }
 
     pub fn readEnum(self: Unpacker, comptime T: type) !T {
         return unpackEnum(self.reader, T);
     }
 
+    fn context(self: Unpacker) Context {
+        return .{ .depth = self.depth, .max_prealloc_size = self.max_prealloc_size };
+    }
+
     pub fn read(self: Unpacker, comptime T: type) !T {
-        return unpackAnyAt(self.reader, self.allocator, T, self.depth);
+        return unpackAnyAt(self.reader, self.allocator, T, self.context());
     }
 };
 
@@ -320,6 +333,12 @@ pub const DecodeOptions = struct {
     /// so the next decode from it reads the next one, which is how a stream
     /// of messages is read.
     allow_trailing_data: bool = false,
+    /// The largest string, binary, array or map, in bytes, that is
+    /// allocated whole as soon as its length is read. Anything larger grows
+    /// as its data arrives, so a short message claiming huge values cannot
+    /// make the decode allocate them. A string or binary already in the
+    /// reader's buffer is allocated whole at any size.
+    max_prealloc_size: usize = default_max_prealloc_size,
 };
 
 pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader, options: DecodeOptions) DecodeError!Decoded(T) {
@@ -338,7 +357,9 @@ pub fn decode(comptime T: type, allocator: Allocator, reader: *std.Io.Reader, op
 
 pub fn decodeLeaky(comptime T: type, allocator: ?Allocator, reader: *std.Io.Reader, options: DecodeOptions) DecodeError!T {
     // The reader's `EndOfStream` mid-message is the message being cut short.
-    const value = unpacker(reader, allocator).read(T) catch |err| switch (err) {
+    var u = unpacker(reader, allocator);
+    u.max_prealloc_size = options.max_prealloc_size;
+    const value = u.read(T) catch |err| switch (err) {
         error.EndOfStream => return error.UnexpectedEndOfInput,
         else => |e| return e,
     };
@@ -1125,4 +1146,179 @@ test "smoke: every Unpacker method is instantiated and called" {
         var r = std.Io.Reader.fixed(&[_]u8{0x2a});
         try std.testing.expectEqual(@as(u8, 42), try unpacker(&r, alloc).read(u8));
     }
+}
+
+/// Counts what is allocated, and fails any single allocation larger than
+/// `max`, so a test can tell an allocation sized by a lying header from one
+/// sized by real input.
+const CountingAllocator = struct {
+    child: Allocator,
+    max: usize = std.math.maxInt(usize),
+    total: usize = 0,
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (len > self.max) return null;
+        self.total += len;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.total += new_len -| memory.len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) return null;
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.total += new_len -| memory.len;
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+const LyingMap = struct {
+    map: std.AutoHashMapUnmanaged(u32, u32),
+
+    pub fn msgpackRead(u: anytype) !LyingMap {
+        return .{ .map = try u.readMap(std.AutoHashMapUnmanaged(u32, u32)) };
+    }
+};
+
+const Bytes = struct {
+    data: []const u8,
+
+    pub fn msgpackRead(u: anytype) !Bytes {
+        return .{ .data = try u.readBinary() };
+    }
+};
+
+/// A tree whose children are read through `readArray`, so every level is
+/// an allocation sized by a header.
+const Tree = struct {
+    children: []const Tree,
+
+    // Recursive, so the error set has to be spelled out.
+    pub fn msgpackRead(u: anytype) anyerror!Tree {
+        return .{ .children = try u.readArray(Tree) };
+    }
+};
+
+fn expectDecodeError(comptime T: type, expected: anyerror, input: []const u8, max_prealloc_size: usize) !void {
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const options: DecodeOptions = .{ .max_prealloc_size = max_prealloc_size };
+
+    var counting: CountingAllocator = .{ .child = arena.allocator(), .max = 4096 };
+    try std.testing.expectError(expected, decodeFromSliceLeaky(T, counting.allocator(), input, options));
+    try std.testing.expect(counting.total <= 4096);
+
+    counting.total = 0;
+    var buf: [16]u8 = undefined;
+    var trickle = TrickleReader.init(&buf, input);
+    try std.testing.expectError(expected, decodeLeaky(T, counting.allocator(), &trickle.reader, options));
+    try std.testing.expect(counting.total <= 4096);
+}
+
+test "a length in the input is not trusted past max_prealloc_size" {
+    // Each claims gigabytes in five bytes.
+    try expectDecodeError([]const u8, error.UnexpectedEndOfInput, "\xdb\xff\xff\xff\xff", 1024);
+    try expectDecodeError(Bytes, error.UnexpectedEndOfInput, "\xc6\x7f\xff\xff\xff", 1024);
+    try expectDecodeError([]const u64, error.UnexpectedEndOfInput, "\xdd\x10\x00\x00\x00", 1024);
+    try expectDecodeError(LyingMap, error.UnexpectedEndOfInput, "\xdf\x10\x00\x00\x00", 1024);
+    try expectDecodeError(struct { name: []const u8 }, error.UnexpectedEndOfInput, "\x81\xa4name\xdb\xff\xff\xff\xff", 1024);
+}
+
+test "nested lengths each preallocate at most max_prealloc_size" {
+    // Every level claims 4096 children, 64 KiB of slices, and the first child
+    // is the next level. 64 levels would preallocate 4 MiB if trusted.
+    var input: [5 * 64]u8 = undefined;
+    for (0..64) |i| @memcpy(input[i * 5 ..][0..5], "\xdd\x00\x00\x10\x00");
+
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var counting: CountingAllocator = .{ .child = arena.allocator() };
+    var reader: std.Io.Reader = .fixed(&input);
+    var u = unpacker(&reader, counting.allocator());
+    u.max_prealloc_size = 1024;
+    try std.testing.expectError(error.EndOfStream, u.read(Tree));
+    try std.testing.expect(counting.total <= 64 * 1024);
+}
+
+test "values past max_prealloc_size decode as they arrive" {
+    var text: [3000]u8 = undefined;
+    for (&text, 0..) |*c, i| c.* = @intCast('a' + i % 26);
+    var numbers: [500]u64 = undefined;
+    for (&numbers, 0..) |*n, i| n.* = i * 1_000_003;
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try encode(.{ .text = @as([]const u8, &text), .numbers = @as([]const u64, &numbers) }, &out.writer);
+
+    const Decoded2 = struct { text: []const u8, numbers: []const u64 };
+    for ([_]usize{ 0, 100, default_max_prealloc_size }) |limit| {
+        var arena: ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const options: DecodeOptions = .{ .max_prealloc_size = limit };
+
+        const from_slice = try decodeFromSliceLeaky(Decoded2, arena.allocator(), out.written(), options);
+        try std.testing.expectEqualSlices(u8, &text, from_slice.text);
+        try std.testing.expectEqualSlices(u64, &numbers, from_slice.numbers);
+
+        var buf: [16]u8 = undefined;
+        var trickle = TrickleReader.init(&buf, out.written());
+        const from_stream = try decodeLeaky(Decoded2, arena.allocator(), &trickle.reader, options);
+        try std.testing.expectEqualSlices(u8, &text, from_stream.text);
+        try std.testing.expectEqualSlices(u64, &numbers, from_stream.numbers);
+    }
+}
+
+test "a map past max_prealloc_size decodes as it arrives" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("\xde\x01\x2c"); // map of 300
+    for (0..300) |i| {
+        try encode(@as(u32, @intCast(i)), &out.writer);
+        try encode(@as(u32, @intCast(i * 7)), &out.writer);
+    }
+
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [16]u8 = undefined;
+    var trickle = TrickleReader.init(&buf, out.written());
+    const decoded = try decodeLeaky(LyingMap, arena.allocator(), &trickle.reader, .{ .max_prealloc_size = 100 });
+    try std.testing.expectEqual(300, decoded.map.count());
+    for (0..300) |i| try std.testing.expectEqual(@as(u32, @intCast(i * 7)), decoded.map.get(@intCast(i)).?);
+}
+
+test "zero-size items decode" {
+    const items = try decodeFromSliceLeaky([]const void, std.testing.allocator, "\x92\xc0\xc0", .{});
+    try std.testing.expectEqual(2, items.len);
+}
+
+test "items that take no input decode at any length" {
+    const NoInput = struct {
+        x: u32,
+        pub fn msgpackRead(_: anytype) !@This() {
+            return .{ .x = 1 };
+        }
+    };
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const few = try decodeFromSliceLeaky([]const NoInput, arena.allocator(), "\x93", .{});
+    try std.testing.expectEqual(3, few.len);
+    const many = try decodeFromSliceLeaky([]const NoInput, arena.allocator(), "\xdc\x01\x00", .{ .max_prealloc_size = 16 });
+    try std.testing.expectEqual(256, many.len);
 }

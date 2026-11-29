@@ -1,4 +1,6 @@
 const std = @import("std");
+const Context = @import("utils.zig").Context;
+const readBytesAlloc = @import("utils.zig").readBytesAlloc;
 const hdrs = @import("headers.zig");
 const writeByte = @import("utils.zig").writeByte;
 
@@ -93,16 +95,15 @@ pub fn packStringLiteral(noalias writer: *std.Io.Writer, comptime value: []const
 /// decodes to null. Lets a caller hand an optional type straight down instead
 /// of testing for nil itself, the way the other `unpack*` entry points do.
 pub fn unpackStringValue(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
+    return unpackStringValueAt(reader, allocator, T, .{});
+}
+
+pub fn unpackStringValueAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const len = if (isOptional(T))
         try unpackStringHeader(reader, ?u32) orelse return null
     else
         try unpackStringHeader(reader, u32);
-
-    const data = try allocator.alloc(u8, len);
-    errdefer allocator.free(data);
-
-    try readSliceFast(reader, data);
-    return data;
+    return try readBytesAlloc(reader, allocator, len, ctx);
 }
 
 pub fn unpackString(reader: *std.Io.Reader, allocator: std.mem.Allocator) ![]u8 {

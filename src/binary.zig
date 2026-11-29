@@ -1,4 +1,6 @@
 const std = @import("std");
+const Context = @import("utils.zig").Context;
+const readBytesAlloc = @import("utils.zig").readBytesAlloc;
 const hdrs = @import("headers.zig");
 
 const isOptional = @import("utils.zig").isOptional;
@@ -59,13 +61,12 @@ pub fn packBinary(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null:
 }
 
 pub fn unpackBinary(reader: *std.Io.Reader, allocator: std.mem.Allocator) ![]u8 {
+    return unpackBinaryAt(reader, allocator, .{});
+}
+
+pub fn unpackBinaryAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, ctx: Context) ![]u8 {
     const len = try unpackBinaryHeader(reader, u32);
-
-    const data = try allocator.alloc(u8, len);
-    errdefer allocator.free(data);
-
-    try readSliceFast(reader, data);
-    return data;
+    return try readBytesAlloc(reader, allocator, len, ctx);
 }
 
 pub fn unpackBinaryInto(reader: *std.Io.Reader, buf: []u8) ![]u8 {
