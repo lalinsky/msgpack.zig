@@ -62,8 +62,27 @@ pub fn unpackFloat(reader: *std.Io.Reader, comptime T: type) !T {
     switch (header) {
         hdrs.FLOAT32 => return try readFloatValue(reader, f32, Type),
         hdrs.FLOAT64 => return try readFloatValue(reader, f64, Type),
-        else => return maybeUnpackNull(header, T),
+        else => return try unpackFloatFromOther(reader, header, T),
     }
+}
+
+/// Encoders without a separate float type, such as JavaScript's, write whole
+/// numbers as integers, so an integer decodes into a float too.
+noinline fn unpackFloatFromOther(reader: *std.Io.Reader, header: u8, comptime T: type) !T {
+    const Type = assertFloatType(T);
+    return switch (header) {
+        hdrs.POSITIVE_FIXINT_MIN...hdrs.POSITIVE_FIXINT_MAX => @floatFromInt(header),
+        hdrs.NEGATIVE_FIXINT_MIN...hdrs.NEGATIVE_FIXINT_MAX => @floatFromInt(@as(i8, @bitCast(header))),
+        hdrs.UINT8 => @as(Type, @floatFromInt(try takeInt(reader, u8))),
+        hdrs.UINT16 => @as(Type, @floatFromInt(try takeInt(reader, u16))),
+        hdrs.UINT32 => @as(Type, @floatFromInt(try takeInt(reader, u32))),
+        hdrs.UINT64 => @as(Type, @floatFromInt(try takeInt(reader, u64))),
+        hdrs.INT8 => @as(Type, @floatFromInt(try takeInt(reader, i8))),
+        hdrs.INT16 => @as(Type, @floatFromInt(try takeInt(reader, i16))),
+        hdrs.INT32 => @as(Type, @floatFromInt(try takeInt(reader, i32))),
+        hdrs.INT64 => @as(Type, @floatFromInt(try takeInt(reader, i64))),
+        else => maybeUnpackNull(header, T),
+    };
 }
 
 const packed_null = [_]u8{0xc0};
@@ -153,6 +172,34 @@ test "readFloat: float64 (inf)" {
         const value = try unpackFloat(&reader, T);
         try std.testing.expect(std.math.isInf(value));
     }
+}
+
+test "readFloat: integers" {
+    const cases = [_]struct { bytes: []const u8, value: f64 }{
+        .{ .bytes = &.{0x05}, .value = 5 },
+        .{ .bytes = &.{0xff}, .value = -1 },
+        .{ .bytes = &.{ 0xcc, 0xc8 }, .value = 200 },
+        .{ .bytes = &.{ 0xcd, 0x01, 0x00 }, .value = 256 },
+        .{ .bytes = &.{ 0xce, 0x00, 0x01, 0x00, 0x00 }, .value = 65536 },
+        .{ .bytes = &.{ 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, .value = 18446744073709551616.0 },
+        .{ .bytes = &.{ 0xd0, 0x80 }, .value = -128 },
+        .{ .bytes = &.{ 0xd1, 0xff, 0x00 }, .value = -256 },
+        .{ .bytes = &.{ 0xd2, 0xff, 0xff, 0x00, 0x00 }, .value = -65536 },
+        .{ .bytes = &.{ 0xd3, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, .value = -9223372036854775808 },
+    };
+    for (cases) |case| {
+        var reader = std.Io.Reader.fixed(case.bytes);
+        try std.testing.expectEqual(case.value, try unpackFloat(&reader, f64));
+        reader = std.Io.Reader.fixed(case.bytes);
+        try std.testing.expectEqual(@as(f32, @floatCast(case.value)), (try unpackFloat(&reader, ?f32)).?);
+    }
+
+    // Too large for an f16, like a float64 would be.
+    var reader = std.Io.Reader.fixed(&.{ 0xce, 0x00, 0x10, 0x00, 0x00 });
+    try std.testing.expect(std.math.isInf(try unpackFloat(&reader, f16)));
+
+    reader = std.Io.Reader.fixed(&.{ 0xa1, 'x' });
+    try std.testing.expectError(error.UnexpectedToken, unpackFloat(&reader, f64));
 }
 
 test "writeFloat: float32 (pi)" {

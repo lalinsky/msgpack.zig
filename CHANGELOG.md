@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
 - `max_depth`, 256 as in json.zig: decoding fails with `error.DepthLimitExceeded` when values nest deeper than that, including values stepped over by `skipAny` and `skip_unknown_fields`
 - `DecodeOptions.max_prealloc_size`, 64 KiB by default: the largest string, binary, array or map that is allocated whole as soon as its length is read. Larger ones grow as their data arrives. `Unpacker` has the same field
+- An integer decodes into a float, since encoders without a separate float type, such as JavaScript's, write `5.0` as the integer `5`. An integer too large for the float type decodes to infinity, as a float64 would
 
 ### Changed
 - `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
