@@ -1,4 +1,5 @@
 const std = @import("std");
+const Context = @import("utils.zig").Context;
 
 const NonOptional = @import("utils.zig").NonOptional;
 
@@ -15,7 +16,7 @@ const packFloat = @import("float.zig").packFloat;
 const unpackFloat = @import("float.zig").unpackFloat;
 
 const packString = @import("string.zig").packString;
-const unpackStringValue = @import("string.zig").unpackStringValue;
+const unpackStringValueAt = @import("string.zig").unpackStringValueAt;
 const String = @import("string.zig").String;
 const Binary = @import("binary.zig").Binary;
 
@@ -108,30 +109,30 @@ pub fn packAny(writer: *std.Io.Writer, value: anytype) !void {
 /// than testing for nil here and stripping it — that would read the header
 /// twice and leave each leaf's own nil handling unused.
 pub fn unpackAny(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
-    return unpackAnyAt(reader, allocator, T, 0);
+    return unpackAnyAt(reader, allocator, T, .{});
 }
 
 /// `unpackAny` for a value inside `depth` enclosing containers.
-pub fn unpackAnyAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+pub fn unpackAnyAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     switch (@typeInfo(NonOptional(T))) {
         .void => return unpackNull(reader),
         .bool => return unpackBool(reader, T),
         .int => return unpackInt(reader, T),
         .float => return unpackFloat(reader, T),
-        .@"struct" => return unpackStructAt(reader, allocator, T, depth),
-        .@"union" => return unpackUnionAt(reader, allocator, T, depth),
+        .@"struct" => return unpackStructAt(reader, allocator, T, ctx),
+        .@"union" => return unpackUnionAt(reader, allocator, T, ctx),
         .@"enum" => return unpackEnum(reader, T),
-        .array => return unpackFixedArray(reader, allocator, T, depth),
+        .array => return unpackFixedArray(reader, allocator, T, ctx),
         .pointer => |ptr_info| {
             if (ptr_info.size == .slice) {
                 if (isString(T)) {
-                    return unpackStringValue(reader, allocator, T);
+                    return unpackStringValueAt(reader, allocator, T, ctx);
                 } else {
-                    return unpackArrayAt(reader, allocator, T, depth);
+                    return unpackArrayAt(reader, allocator, T, ctx);
                 }
             } else if (ptr_info.size == .one) {
-                if (comptime isContainer(ptr_info.child)) return unpackPointerToContainer(reader, allocator, T, depth);
-                return unpackPointer(reader, allocator, T, depth);
+                if (comptime isContainer(ptr_info.child)) return unpackPointerToContainer(reader, allocator, T, ctx);
+                return unpackPointer(reader, allocator, T, ctx);
             }
         },
         else => {},
@@ -159,19 +160,19 @@ fn packPointee(writer: *std.Io.Writer, value: anytype) anyerror!void {
 /// functions turn into `UnexpectedEndOfInput`.
 const UnpackError = DecodeError || error{EndOfStream};
 
-fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) UnpackError!T {
-    return unpackPointer(reader, allocator, T, depth);
+fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) UnpackError!T {
+    return unpackPointer(reader, allocator, T, ctx);
 }
 
 /// Allocates the pointee and unpacks into it. This is what recursive types
 /// need, such as a node that holds an optional pointer to another node.
-fn unpackPointer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+fn unpackPointer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     if (isOptional(T) and try unpackNullIfPresent(reader)) return null;
 
     const Child = @typeInfo(NonOptional(T)).pointer.child;
     const ptr = try allocator.create(Child);
     errdefer allocator.destroy(ptr);
-    ptr.* = try unpackAnyAt(reader, allocator, Child, depth);
+    ptr.* = try unpackAnyAt(reader, allocator, Child, ctx);
     return ptr;
 }
 

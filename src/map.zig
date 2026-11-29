@@ -15,6 +15,8 @@ const unpackIntValue = @import("int.zig").unpackIntValue;
 const packAny = @import("any.zig").packAny;
 const unpackAnyAt = @import("any.zig").unpackAnyAt;
 const nest = @import("utils.zig").nest;
+const Context = @import("utils.zig").Context;
+const mapAllocSize = @import("utils.zig").mapAllocSize;
 
 pub fn sizeOfPackedMapHeader(len: usize) !usize {
     if (len <= hdrs.FIXMAP_MAX - hdrs.FIXMAP_MIN) {
@@ -71,40 +73,47 @@ pub fn packMap(writer: *std.Io.Writer, value_or_maybe_null: anytype) !void {
 }
 
 pub fn unpackMap(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
-    return unpackMapAt(reader, allocator, T, 0);
+    return unpackMapAt(reader, allocator, T, .{});
 }
 
-pub fn unpackMapAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+pub fn unpackMapAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const is_managed = @hasField(T, "unmanaged");
 
     var map: T = if (is_managed) T.init(allocator) else .{};
     errdefer if (is_managed) map.deinit() else map.deinit(allocator);
 
-    try unpackMapIntoAt(reader, allocator, &map, depth);
+    try unpackMapIntoAt(reader, allocator, &map, ctx);
 
     return map;
 }
 
 pub fn unpackMapInto(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: anytype) !void {
-    return unpackMapIntoAt(reader, allocator, map, 0);
+    return unpackMapIntoAt(reader, allocator, map, .{});
 }
 
-pub fn unpackMapIntoAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: anytype, depth: u16) !void {
+pub fn unpackMapIntoAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, map: anytype, ctx: Context) !void {
     const T = std.meta.Child(@TypeOf(map));
     const len = try unpackMapHeader(reader, T.Size);
-    const inner = try nest(depth);
-
-    if (@hasField(T, "unmanaged")) {
-        try map.ensureTotalCapacity(len);
-    } else {
-        try map.ensureTotalCapacity(allocator, len);
+    const inner = try nest(ctx);
+    // Past the limit, the length is not trusted: the map grows as entries
+    // arrive.
+    if (mapAllocSize(T, len) <= ctx.max_prealloc_size) {
+        if (@hasField(T, "unmanaged")) {
+            try map.ensureTotalCapacity(len);
+        } else {
+            try map.ensureTotalCapacity(allocator, len);
+        }
     }
 
     for (0..len) |_| {
         var kv: T.KV = undefined;
         kv.key = try unpackAnyAt(reader, allocator, @TypeOf(kv.key), inner);
         kv.value = try unpackAnyAt(reader, allocator, @TypeOf(kv.value), inner);
-        map.putAssumeCapacity(kv.key, kv.value);
+        if (@hasField(T, "unmanaged")) {
+            try map.put(kv.key, kv.value);
+        } else {
+            try map.put(allocator, kv.key, kv.value);
+        }
     }
 }
 

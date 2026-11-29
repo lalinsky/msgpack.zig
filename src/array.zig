@@ -17,6 +17,7 @@ const packAny = @import("any.zig").packAny;
 const unpackAny = @import("any.zig").unpackAny;
 const unpackAnyAt = @import("any.zig").unpackAnyAt;
 const nest = @import("utils.zig").nest;
+const Context = @import("utils.zig").Context;
 
 pub fn sizeOfPackedArrayHeader(len: usize) !usize {
     if (len <= hdrs.FIXARRAY_MAX - hdrs.FIXARRAY_MIN) {
@@ -70,31 +71,54 @@ pub fn packArray(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: 
 }
 
 pub fn unpackArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type) !T {
-    return unpackArrayAt(reader, allocator, T, 0);
+    return unpackArrayAt(reader, allocator, T, .{});
 }
 
-pub fn unpackArrayAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+pub fn unpackArrayAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const len = if (isOptional(T))
         try unpackArrayHeader(reader, ?u32) orelse return null
     else
         try unpackArrayHeader(reader, u32);
-    const inner = try nest(depth);
+    const inner = try nest(ctx);
 
     const Item = std.meta.Child(NonOptional(T));
+    const size = std.math.mul(usize, len, @sizeOf(Item)) catch std.math.maxInt(usize);
+    if (@sizeOf(Item) == 0 or size <= ctx.max_prealloc_size) {
+        @branchHint(.likely);
+        const data = try allocator.alloc(Item, len);
+        errdefer allocator.free(data);
 
-    const data = try allocator.alloc(Item, len);
-    errdefer allocator.free(data);
+        for (0..len) |i| {
+            data[i] = try unpackAnyAt(reader, allocator, Item, inner);
+        }
 
-    for (0..len) |i| {
-        data[i] = try unpackAnyAt(reader, allocator, Item, inner);
+        return data;
     }
 
-    return data;
+    return try unpackArrayGrowing(reader, allocator, Item, len, inner);
+}
+
+/// Past `max_prealloc_size`, the length is not trusted: the slice grows as
+/// items arrive. `inner` is the context of the items.
+noinline fn unpackArrayGrowing(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime Item: type, len: usize, inner: Context) ![]Item {
+    @branchHint(.cold);
+    var list: std.ArrayList(Item) = try .initCapacity(allocator, inner.max_prealloc_size / @sizeOf(Item));
+    errdefer list.deinit(allocator);
+    while (list.items.len < len) {
+        if (list.items.len == list.capacity) try list.ensureUnusedCapacity(allocator, 1);
+        const dest = list.unusedCapacitySlice();
+        const n = @min(dest.len, len - list.items.len);
+        for (dest[0..n]) |*item| {
+            item.* = try unpackAnyAt(reader, allocator, Item, inner);
+            list.items.len += 1;
+        }
+    }
+    return list.toOwnedSlice(allocator);
 }
 
 /// Unpacks a fixed-size array, the counterpart of how `packAny` writes one: an
 /// array of exactly `N` items, or for `[N]u8` a string of exactly `N` bytes.
-pub fn unpackFixedArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, depth: u16) !T {
+pub fn unpackFixedArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const info = @typeInfo(NonOptional(T)).array;
     const unpackHeader = if (info.child == u8) unpackStringHeader else unpackArrayHeader;
 
@@ -108,7 +132,7 @@ pub fn unpackFixedArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
     if (info.child == u8) {
         try readSliceFast(reader, &result);
     } else {
-        const inner = try nest(depth);
+        const inner = try nest(ctx);
         for (&result) |*item| {
             item.* = try unpackAnyAt(reader, allocator, info.child, inner);
         }
@@ -117,12 +141,12 @@ pub fn unpackFixedArray(reader: *std.Io.Reader, allocator: std.mem.Allocator, co
 }
 
 pub fn unpackArrayInto(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime Item: type, buffer: []Item) ![]Item {
-    return unpackArrayIntoAt(reader, allocator, Item, buffer, 0);
+    return unpackArrayIntoAt(reader, allocator, Item, buffer, .{});
 }
 
-pub fn unpackArrayIntoAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime Item: type, buffer: []Item, depth: u16) ![]Item {
+pub fn unpackArrayIntoAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime Item: type, buffer: []Item, ctx: Context) ![]Item {
     const len = try unpackArrayHeader(reader, u32);
-    const inner = try nest(depth);
+    const inner = try nest(ctx);
 
     if (buffer.len < len) {
         return error.NoSpaceLeft;
@@ -175,7 +199,7 @@ test "unpackFixedArray: round trip" {
     try packAny(&writer, [2]f64{ 1.5, -2.25 });
 
     var reader = std.Io.Reader.fixed(writer.buffered());
-    try std.testing.expectEqual([2]f64{ 1.5, -2.25 }, try unpackFixedArray(&reader, std.testing.allocator, [2]f64, 0));
+    try std.testing.expectEqual([2]f64{ 1.5, -2.25 }, try unpackFixedArray(&reader, std.testing.allocator, [2]f64, .{}));
 }
 
 test "unpackFixedArray: [N]u8 is a string, like packAny writes it" {
@@ -184,23 +208,23 @@ test "unpackFixedArray: [N]u8 is a string, like packAny writes it" {
     try packAny(&writer, [3]u8{ 'a', 'b', 'c' });
 
     var reader = std.Io.Reader.fixed(writer.buffered());
-    try std.testing.expectEqual([3]u8{ 'a', 'b', 'c' }, try unpackFixedArray(&reader, std.testing.allocator, [3]u8, 0));
+    try std.testing.expectEqual([3]u8{ 'a', 'b', 'c' }, try unpackFixedArray(&reader, std.testing.allocator, [3]u8, .{}));
 }
 
 test "unpackFixedArray: null" {
     var reader = std.Io.Reader.fixed(&packed_null);
-    try std.testing.expectEqual(null, try unpackFixedArray(&reader, std.testing.allocator, ?[3]u32, 0));
+    try std.testing.expectEqual(null, try unpackFixedArray(&reader, std.testing.allocator, ?[3]u32, .{}));
 }
 
 test "unpackFixedArray: wrong length" {
     const packed_two = [_]u8{ 0x92, 0x01, 0x02 };
     var reader = std.Io.Reader.fixed(&packed_two);
-    try std.testing.expectError(error.UnexpectedToken, unpackFixedArray(&reader, std.testing.allocator, [3]u32, 0));
+    try std.testing.expectError(error.UnexpectedToken, unpackFixedArray(&reader, std.testing.allocator, [3]u32, .{}));
 }
 
 test "unpackFixedArray: string of the wrong length" {
     var reader = std.Io.Reader.fixed("\xa2ab");
-    try std.testing.expectError(error.LengthMismatch, unpackFixedArray(&reader, std.testing.allocator, [3]u8, 0));
+    try std.testing.expectError(error.LengthMismatch, unpackFixedArray(&reader, std.testing.allocator, [3]u8, .{}));
 }
 
 test "sizeOfPackedArrayHeader: array16 boundary" {
