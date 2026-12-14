@@ -228,7 +228,9 @@ const UserRef = union(enum) {
 
 A `msgpackRead` counts as one level toward `max_depth`. One that reads its own type, directly or
 through other types, has to spell out its error sets, since Zig cannot infer them for recursion:
-`msgpack.UnpackError` for `msgpackRead` and `msgpack.PackError` for `msgpackWrite`.
+`msgpack.UnpackError` for `msgpackRead` and `msgpack.PackError` for `msgpackWrite`. The exception
+is a `msgpackWrite` whose recursion goes through a pointer, such as `next: ?*const Node`: writing a
+pointer may return any error, so leave that one's error set inferred, as `!void`.
 
 `msgpack.Value` holds a value of any shape, laid out like `std.json.Value` with MessagePack's own
 kinds added: a union of `null`, `bool`, `int` (`i64`), `uint` (`u64`), `float32`, `float64`,

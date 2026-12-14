@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `msgpack.Value`, for a value of any shape, laid out like `std.json.Value` with MessagePack's own kinds added. It decodes and encodes like any other type, so it can also be one field of an otherwise fixed struct. Only maps with string keys are supported
 - `msgpack.Ext`, an extension value kept as its type and raw data, with `Packer.writeExt`, `Unpacker.readExt`, `packExt` and `unpackExt`. A field of type `Ext` is written as a MessagePack ext
 - `Unpacker.peek()`, which tells what kind of value comes next without consuming it, and `Unpacker.readArrayHeader`, the counterpart of `Packer.writeArrayHeader`
-- `msgpack.UnpackError` and `msgpack.PackError`, the error sets for a `msgpackRead` or `msgpackWrite` that calls itself
+- `msgpack.UnpackError` and `msgpack.PackError`, the error sets for a `msgpackRead` or `msgpackWrite` that calls itself, other than a `msgpackWrite` that recurses through a pointer
 - An integer decodes into a float, since encoders without a separate float type, such as JavaScript's, write `5.0` as the integer `5`. An integer too large for the float type decodes to infinity, as a float64 would
 
 ### Changed

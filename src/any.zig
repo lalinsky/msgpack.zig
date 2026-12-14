@@ -176,7 +176,8 @@ pub fn unpackCustomAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comp
 /// pointer to its own type. Its inferred error set would then depend on itself,
 /// which Zig rejects as a dependency loop, so the recursion through such a
 /// pointer goes through a function with an explicit error set: `UnpackError`
-/// for unpacking, and `PackError` for packing.
+/// for unpacking, and `anyerror` for packing, since a `msgpackWrite` may
+/// return errors of its own.
 fn isContainer(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => true,
@@ -184,7 +185,7 @@ fn isContainer(comptime T: type) bool {
     };
 }
 
-fn packPointee(writer: *std.Io.Writer, value: anytype) PackError!void {
+fn packPointee(writer: *std.Io.Writer, value: anytype) anyerror!void {
     return packAny(writer, value.*);
 }
 

@@ -1527,12 +1527,13 @@ test "msgpackRead and msgpackWrite work on an enum" {
     try std.testing.expectEqual(@as(?Level, .low), try unpackEnum(&r, ?Level));
 }
 
-test "a recursive msgpackWrite through a pointer can name PackError" {
+test "a msgpackWrite reached through a pointer: recursion, and errors of its own" {
+    // Recursion through a pointer works with an inferred error set.
     const Branch = struct {
         value: u8,
         left: ?*const @This() = null,
 
-        pub fn msgpackWrite(self: @This(), p: Packer) PackError!void {
+        pub fn msgpackWrite(self: @This(), p: Packer) !void {
             try p.writeArrayHeader(2);
             try p.writeInt(self.value);
             try p.write(self.left);
@@ -1542,6 +1543,21 @@ test "a recursive msgpackWrite through a pointer can name PackError" {
     var buffer: [16]u8 = undefined;
     const bytes = try encodeToBuffer(Branch{ .value = 1, .left = &leaf }, &buffer);
     try std.testing.expectEqualSlices(u8, "\x92\x01\x92\x02\xc0", bytes);
+
+    // A hook's own errors come out through a pointer as they do by value.
+    const Checked = struct {
+        value: u8,
+
+        pub fn msgpackWrite(self: @This(), p: Packer) !void {
+            if (self.value == 0) return error.Invalid;
+            try p.writeInt(self.value);
+        }
+    };
+    const Holder = struct { checked: Checked };
+    const bad: Checked = .{ .value = 0 };
+    const holder: Holder = .{ .checked = bad };
+    try std.testing.expectError(error.Invalid, encodeToBuffer(&bad, &buffer));
+    try std.testing.expectError(error.Invalid, encodeToBuffer(&holder, &buffer));
 }
 
 test "an Ext field is written as a MessagePack ext" {
