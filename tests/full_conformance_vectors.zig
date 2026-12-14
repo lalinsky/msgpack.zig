@@ -38,6 +38,60 @@ fn expectBytesVector(comptime unpack: fn (*std.Io.Reader, std.mem.Allocator) any
     try std.testing.expectEqualSlices(u8, vector.encodings[0], writer.buffered());
 }
 
+/// Every encoding in a vector also decodes as a `msgpack.Value` of the
+/// matching kind.
+fn decodeValue(arena: *std.heap.ArenaAllocator, encoding: []const u8) !msgpack.Value {
+    return msgpack.decodeFromSliceLeaky(msgpack.Value, arena.allocator(), encoding, .{});
+}
+
+fn expectValueBytes(comptime kind: std.meta.Tag(msgpack.Value), vector: BytesVector) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (vector.encodings) |encoding| {
+        const value = try decodeValue(&arena, encoding);
+        try std.testing.expectEqualSlices(u8, vector.expected, @field(value, @tagName(kind)));
+    }
+}
+
+fn expectValueNumber(vector: NumberVector) !void {
+    const value = try msgpack.decodeFromSliceLeaky(msgpack.Value, null, vector.encoding, .{});
+    switch (vector.kind) {
+        .signed => try std.testing.expectEqual(vector.signed, value.int),
+        .unsigned => if (std.math.cast(i64, vector.unsigned)) |i| {
+            try std.testing.expectEqual(i, value.int);
+        } else {
+            try std.testing.expectEqual(vector.unsigned, value.uint);
+        },
+        .float => switch (vector.encoding[0]) {
+            0xca => try std.testing.expectEqual(vector.float, value.float32),
+            else => try std.testing.expectEqual(vector.float, value.float64),
+        },
+    }
+}
+
+/// Skips only the encodings that are a bare header for a non-empty
+/// container, which some vectors carry to test the header alone. Every other
+/// encoding is a whole message and has to decode.
+fn expectValueLen(comptime kind: std.meta.Tag(msgpack.Value), vector: HeaderVector) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (vector.encodings) |encoding| {
+        const header_len = switch (kind) {
+            .array => arrayHeaderLen(encoding),
+            .map => mapHeaderLen(encoding),
+            else => unreachable,
+        };
+        if (vector.len > 0 and encoding.len == header_len) continue;
+        const value = try decodeValue(&arena, encoding);
+        const len = switch (kind) {
+            .array => value.array.items.len,
+            .map => value.map.count(),
+            else => unreachable,
+        };
+        try std.testing.expectEqual(vector.len, len);
+    }
+}
+
 fn unpackStringAlloc(reader: *std.Io.Reader, allocator: std.mem.Allocator) ![]u8 {
     return msgpack.unpackString(reader, allocator);
 }
@@ -92,6 +146,7 @@ fn expectMapHeaderVector(vector: HeaderVector) !void {
 test "full msgpack-test-suite: nil" {
     var reader_65 = std.Io.Reader.fixed(&[_]u8{0xc0});
     try msgpack.unpackNull(&reader_65);
+    try std.testing.expect(try msgpack.decodeFromSliceLeaky(msgpack.Value, null, &[_]u8{0xc0}, .{}) == .null);
 }
 
 test "full msgpack-test-suite: bool" {
@@ -102,6 +157,7 @@ test "full msgpack-test-suite: bool" {
     for (vectors) |vector| {
         var reader = std.Io.Reader.fixed(vector.encoding);
         try std.testing.expectEqual(vector.expected, try msgpack.unpackBool(&reader, bool));
+        try std.testing.expectEqual(vector.expected, (try msgpack.decodeFromSliceLeaky(msgpack.Value, null, vector.encoding, .{})).bool);
     }
 }
 
@@ -112,6 +168,7 @@ test "full msgpack-test-suite: binary" {
         .{ .name = "12.binary.yaml #3", .expected = &[_]u8{ 0x00, 0xff }, .encodings = &[_][]const u8{ &[_]u8{ 0xc4, 0x02, 0x00, 0xff }, &[_]u8{ 0xc5, 0x00, 0x02, 0x00, 0xff }, &[_]u8{ 0xc6, 0x00, 0x00, 0x00, 0x02, 0x00, 0xff } } },
     };
     for (vectors) |vector| try expectBytesVector(unpackBinaryAlloc, packBinaryBytes, vector);
+    for (vectors) |vector| try expectValueBytes(.binary, vector);
 }
 
 test "full msgpack-test-suite: string" {
@@ -129,6 +186,7 @@ test "full msgpack-test-suite: string" {
         .{ .name = "32.string-emoji.yaml #2", .expected = &[_]u8{ 0xf0, 0x9f, 0x8d, 0xba }, .encodings = &[_][]const u8{ &[_]u8{ 0xa4, 0xf0, 0x9f, 0x8d, 0xba }, &[_]u8{ 0xd9, 0x04, 0xf0, 0x9f, 0x8d, 0xba } } },
     };
     for (vectors) |vector| try expectBytesVector(unpackStringAlloc, packStringBytes, vector);
+    for (vectors) |vector| try expectValueBytes(.string, vector);
 }
 
 test "full msgpack-test-suite: numbers" {
@@ -264,6 +322,7 @@ test "full msgpack-test-suite: numbers" {
         .{ .name = "23.number-bignum.yaml #9 cf-ff-ff-ff-ff-ff-ff-ff-ff", .kind = .unsigned, .unsigned = 18446744073709551615, .encoding = &[_]u8{ 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
     };
     for (vectors) |vector| try expectNumberVector(vector);
+    for (vectors) |vector| try expectValueNumber(vector);
 }
 
 test "full msgpack-test-suite: array headers" {
@@ -277,6 +336,7 @@ test "full msgpack-test-suite: array headers" {
         .{ .name = "42.nested.yaml #2", .len = 1, .canonical_header_len = 1, .encodings = &[_][]const u8{ &[_]u8{ 0x91, 0x80 }, &[_]u8{ 0xdc, 0x00, 0x01, 0x80 }, &[_]u8{ 0xdd, 0x00, 0x00, 0x00, 0x01, 0x80 } } },
     };
     for (vectors) |vector| try expectArrayHeaderVector(vector);
+    for (vectors) |vector| try expectValueLen(.array, vector);
 }
 
 test "full msgpack-test-suite: map headers" {
@@ -289,4 +349,53 @@ test "full msgpack-test-suite: map headers" {
         .{ .name = "messagepack spec map16 boundary", .len = 16, .canonical_header_len = 3, .encodings = &[_][]const u8{ &[_]u8{ 0xde, 0x00, 0x10 }, &[_]u8{ 0xdf, 0x00, 0x00, 0x00, 0x10 } } },
     };
     for (vectors) |vector| try expectMapHeaderVector(vector);
+    for (vectors) |vector| try expectValueLen(.map, vector);
+}
+
+// The ext layouts from the MessagePack spec: fixext 1 to 16 carry the type
+// byte then the data, and ext 8/16/32 their length, then the type byte, then
+// the data. Timestamps are the ext of type -1, in their 32, 64 and 96-bit
+// forms.
+test "ext and timestamp encodings through Value and Ext" {
+    const Vector = struct { type: i8, data: []const u8, encoding: []const u8, canonical: bool = true };
+    const vectors = [_]Vector{
+        .{ .type = 1, .data = "\x10", .encoding = "\xd4\x01\x10" },
+        .{ .type = 2, .data = "\x20\x21", .encoding = "\xd5\x02\x20\x21" },
+        .{ .type = 3, .data = "\x30\x31\x32\x33", .encoding = "\xd6\x03\x30\x31\x32\x33" },
+        .{ .type = 4, .data = "\x40\x41\x42\x43\x44\x45\x46\x47", .encoding = "\xd7\x04\x40\x41\x42\x43\x44\x45\x46\x47" },
+        .{ .type = 5, .data = "PPPPPPPPPPPPPPPP", .encoding = "\xd8\x05PPPPPPPPPPPPPPPP" },
+        .{ .type = 6, .data = "", .encoding = "\xc7\x00\x06" },
+        .{ .type = 7, .data = "\x70\x71\x72", .encoding = "\xc7\x03\x07\x70\x71\x72" },
+        .{ .type = 8, .data = "\x80\x81\x82", .encoding = "\xc8\x00\x03\x08\x80\x81\x82", .canonical = false },
+        .{ .type = 9, .data = "\x90\x91\x92", .encoding = "\xc9\x00\x00\x00\x03\x09\x90\x91\x92", .canonical = false },
+        .{ .type = -128, .data = "\x01", .encoding = "\xd4\x80\x01" },
+        // timestamp 32: 2018-01-02T03:04:05Z
+        .{ .type = -1, .data = "\x5a\x4a\xf6\xa5", .encoding = "\xd6\xff\x5a\x4a\xf6\xa5" },
+        // timestamp 64: the same second plus 678901234 ns
+        .{ .type = -1, .data = "\xa1\xde\xd3\xc8\x5a\x4a\xf6\xa5", .encoding = "\xd7\xff\xa1\xde\xd3\xc8\x5a\x4a\xf6\xa5" },
+        // timestamp 96: 1969-12-31T23:59:59.999999999Z, before the epoch
+        .{ .type = -1, .data = "\x3b\x9a\xc9\xff\xff\xff\xff\xff\xff\xff\xff\xff", .encoding = "\xc7\x0c\xff\x3b\x9a\xc9\xff\xff\xff\xff\xff\xff\xff\xff\xff" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (vectors) |vector| {
+        const value = try decodeValue(&arena, vector.encoding);
+        try std.testing.expectEqual(vector.type, value.ext.type);
+        try std.testing.expectEqualSlices(u8, vector.data, value.ext.data);
+
+        const ext = try msgpack.decodeFromSliceLeaky(msgpack.Ext, arena.allocator(), vector.encoding, .{});
+        try std.testing.expectEqual(vector.type, ext.type);
+        try std.testing.expectEqualSlices(u8, vector.data, ext.data);
+
+        // Written back in the smallest form, which is the vector's own
+        // unless it chose a wider length than it needed.
+        var buffer: [32]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try msgpack.encode(value, &writer);
+        if (vector.canonical) try std.testing.expectEqualSlices(u8, vector.encoding, writer.buffered());
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const again = try msgpack.unpackExt(&reader, arena.allocator(), msgpack.Ext);
+        try std.testing.expectEqual(vector.type, again.type);
+        try std.testing.expectEqualSlices(u8, vector.data, again.data);
+    }
 }

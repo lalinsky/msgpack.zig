@@ -25,6 +25,8 @@ const unpackArrayHeader = @import("array.zig").unpackArrayHeader;
 
 const packAny = @import("any.zig").packAny;
 const unpackAnyAt = @import("any.zig").unpackAnyAt;
+const unpackCustomAt = @import("any.zig").unpackCustomAt;
+const packer = @import("msgpack.zig").packer;
 const nest = @import("utils.zig").nest;
 const Context = @import("utils.zig").Context;
 
@@ -143,6 +145,7 @@ pub fn packUnion(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: 
     if (type_info != .@"union") {
         @compileError("Expected union type");
     }
+    if (comptime std.meta.hasFn(Type, "msgpackWrite")) return value.msgpackWrite(packer(writer));
 
     const format = comptime if (std.meta.hasFn(Type, "msgpackFormat")) Type.msgpackFormat() else default_union_format;
     switch (format) {
@@ -289,6 +292,7 @@ pub fn unpackUnion(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptim
 
 pub fn unpackUnionAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
     const Type = NonOptional(T);
+    if (comptime std.meta.hasFn(Type, "msgpackRead")) return unpackCustomAt(reader, allocator, T, ctx);
 
     const format = comptime if (std.meta.hasFn(Type, "msgpackFormat")) Type.msgpackFormat() else default_union_format;
     switch (format) {

@@ -11,9 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
 - `max_depth`, 256 as in json.zig: decoding fails with `error.DepthLimitExceeded` when values nest deeper than that, including values stepped over by `skipAny` and `skip_unknown_fields`
 - `DecodeOptions.max_prealloc_size`, 64 KiB by default: the largest string, binary, array or map that is allocated whole as soon as its length is read. Larger ones grow as their data arrives. `Unpacker` has the same field
+- `msgpack.Value`, for a value of any shape, laid out like `std.json.Value` with MessagePack's own kinds added. It decodes and encodes like any other type, so it can also be one field of an otherwise fixed struct. Only maps with string keys are supported
+- `msgpack.Ext`, an extension value kept as its type and raw data, with `Packer.writeExt`, `Unpacker.readExt`, `packExt` and `unpackExt`. A field of type `Ext` is written as a MessagePack ext
+- `Unpacker.peek()`, which tells what kind of value comes next without consuming it, and `Unpacker.readArrayHeader`, the counterpart of `Packer.writeArrayHeader`
+- `msgpack.UnpackError` and `msgpack.PackError`, the error sets for a `msgpackRead` or `msgpackWrite` that calls itself
 - An integer decodes into a float, since encoders without a separate float type, such as JavaScript's, write `5.0` as the integer `5`. An integer too large for the float type decodes to infinity, as a float64 would
 
 ### Changed
+- `msgpackRead` and `msgpackWrite` work on unions and enums too, not only on structs, and take over a type's encoding wherever it appears, including through `writeUnion`, `readUnion`, `writeEnum`, `readEnum`, `packUnion`, `unpackUnion`, `packEnum` and `unpackEnum`. The payload of an `.as_tagged` union is still written field by field next to the tag
+- A signed integer that is zero or positive is written in the unsigned formats, which is a byte shorter from 128 on: an `i64` holding 200 is now `cc c8` instead of `d1 00 c8`. Every MessagePack decoder reads either form, this one included, but the encoded bytes change
 - `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
 - Decoding fails with `error.TrailingData` when bytes follow the message, instead of ignoring them. Pass `.{ .allow_trailing_data = true }` to read a stream of messages
 - Decoding errors are renamed to follow `std.json` and match json.zig; update any `catch` or `switch` that names them:

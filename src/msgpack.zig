@@ -72,6 +72,14 @@ pub const unpackEnum = @import("enum.zig").unpackEnum;
 
 pub const skipAny = @import("skip.zig").skipAny;
 
+pub const Ext = @import("ext.zig").Ext;
+pub const packExt = @import("ext.zig").packExt;
+pub const unpackExt = @import("ext.zig").unpackExt;
+
+pub const Value = @import("value.zig").Value;
+pub const ValueArray = @import("value.zig").Array;
+pub const ValueMap = @import("value.zig").Map;
+
 pub const packAny = @import("any.zig").packAny;
 pub const unpackAny = @import("any.zig").unpackAny;
 
@@ -93,7 +101,31 @@ pub const default_max_prealloc_size = 64 * 1024;
 
 const Context = @import("utils.zig").Context;
 const unpackStringValueAt = @import("string.zig").unpackStringValueAt;
+const unpackExtAt = @import("ext.zig").unpackExtAt;
+const unpackCustomAt = @import("any.zig").unpackCustomAt;
+const NonOptional = @import("utils.zig").NonOptional;
+const hdrs = @import("headers.zig");
 const unpackBinaryAt = @import("binary.zig").unpackBinaryAt;
+
+/// What `Unpacker.peek` sees coming.
+pub const Kind = enum { null, bool, int, float, string, binary, array, map, ext };
+
+/// What the `Unpacker` methods can fail with: everything a decode can, and the
+/// reader's own `EndOfStream`, which `decode` reports as
+/// `error.UnexpectedEndOfInput`. A `msgpackRead` that calls itself, directly
+/// or through other types, has to spell out its error set, and this is the
+/// one to use.
+pub const UnpackError = DecodeError || error{EndOfStream};
+
+/// What writing a value can fail with, for a `msgpackWrite` that has to
+/// spell out its error set because it calls itself.
+pub const PackError = std.Io.Writer.Error || error{
+    StringTooLong,
+    BinaryTooLong,
+    ArrayTooLong,
+    MapTooLong,
+    ExtTooLong,
+};
 
 pub const Packer = struct {
     writer: *std.Io.Writer,
@@ -162,6 +194,10 @@ pub const Packer = struct {
         return packEnum(self.writer, @TypeOf(value), value);
     }
 
+    pub fn writeExt(self: Packer, value: Ext) !void {
+        return packExt(self.writer, Ext, value);
+    }
+
     pub fn write(self: Packer, value: anytype) !void {
         return packAny(self.writer, value);
     }
@@ -225,6 +261,10 @@ pub const Unpacker = struct {
         return unpackBinaryInto(self.reader, buffer);
     }
 
+    pub fn readArrayHeader(self: Unpacker, comptime T: type) !T {
+        return unpackArrayHeader(self.reader, T);
+    }
+
     pub fn readArray(self: Unpacker, comptime T: type) ![]T {
         return unpackArrayAt(self.reader, self.allocator, []T, self.context());
     }
@@ -254,7 +294,32 @@ pub const Unpacker = struct {
     }
 
     pub fn readEnum(self: Unpacker, comptime T: type) !T {
+        if (comptime std.meta.hasFn(NonOptional(T), "msgpackRead")) return unpackCustomAt(self.reader, self.allocator, T, self.context());
         return unpackEnum(self.reader, T);
+    }
+
+    pub fn readExt(self: Unpacker) !Ext {
+        return unpackExtAt(self.reader, self.allocator, Ext, self.context());
+    }
+
+    /// The kind of the next value, from its header, without consuming
+    /// anything. The unassigned 0xc1 is `error.SyntaxError`.
+    pub fn peek(self: Unpacker) !Kind {
+        return switch (try self.reader.peekByte()) {
+            hdrs.NIL => .null,
+            hdrs.FALSE, hdrs.TRUE => .bool,
+            hdrs.POSITIVE_FIXINT_MIN...hdrs.POSITIVE_FIXINT_MAX,
+            hdrs.NEGATIVE_FIXINT_MIN...hdrs.NEGATIVE_FIXINT_MAX,
+            hdrs.UINT8...hdrs.INT64,
+            => .int,
+            hdrs.FLOAT32, hdrs.FLOAT64 => .float,
+            hdrs.FIXSTR_MIN...hdrs.FIXSTR_MAX, hdrs.STR8, hdrs.STR16, hdrs.STR32 => .string,
+            hdrs.BIN8, hdrs.BIN16, hdrs.BIN32 => .binary,
+            hdrs.FIXARRAY_MIN...hdrs.FIXARRAY_MAX, hdrs.ARRAY16, hdrs.ARRAY32 => .array,
+            hdrs.FIXMAP_MIN...hdrs.FIXMAP_MAX, hdrs.MAP16, hdrs.MAP32 => .map,
+            hdrs.FIXEXT1...hdrs.FIXEXT16, hdrs.EXT8, hdrs.EXT16, hdrs.EXT32 => .ext,
+            hdrs.NEVER_USED => error.SyntaxError,
+        };
     }
 
     fn context(self: Unpacker) Context {
@@ -781,7 +846,7 @@ const DrainingWriter = struct {
 
 test "encode through a writer whose buffer is smaller than a value" {
     const Inner = struct { flag: bool, ratio: f32 };
-    const Value = struct {
+    const Record = struct {
         none: ?u8,
         yes: bool,
         fix: u8,
@@ -798,7 +863,7 @@ test "encode through a writer whose buffer is smaller than a value" {
         list: []const u32,
         inner: Inner,
     };
-    const value = Value{
+    const value = Record{
         .none = null,
         .yes = true,
         .fix = 7,
@@ -955,22 +1020,22 @@ test "custom msgpackWrite/msgpackRead using writeArray and readArray" {
 test "unpacker readUnion" {
     // `refAllDecls` does not instantiate generic functions, so a signature
     // mismatch here stays invisible until something actually calls it.
-    const Value = union(enum) { a: u8, b: u16 };
+    const Choice = union(enum) { a: u8, b: u16 };
 
     const packed_union_a = [_]u8{ 0x81, 0xa1, 'a', 0x01 };
     var reader = std.Io.Reader.fixed(&packed_union_a);
     try std.testing.expectEqual(
-        Value{ .a = 1 },
-        try unpacker(&reader, std.testing.allocator).readUnion(Value),
+        Choice{ .a = 1 },
+        try unpacker(&reader, std.testing.allocator).readUnion(Choice),
     );
 
-    // An optional union is expressed by asking for `?Value`, which
+    // An optional union is expressed by asking for `?Choice`, which
     // `unpackUnion` already handles.
     const packed_null_union = [_]u8{0xc0};
     var null_reader = std.Io.Reader.fixed(&packed_null_union);
     try std.testing.expectEqual(
-        @as(?Value, null),
-        try unpacker(&null_reader, std.testing.allocator).readUnion(?Value),
+        @as(?Choice, null),
+        try unpacker(&null_reader, std.testing.allocator).readUnion(?Choice),
     );
 }
 
@@ -1011,7 +1076,7 @@ test "smoke: every Packer method is instantiated and called" {
         "writeFloat",  "writeStringHeader", "writeString", "writeBinaryHeader",
         "writeBinary", "writeArrayHeader",  "writeArray",  "writeMapHeader",
         "writeMap",    "writeStruct",       "writeUnion",  "writeEnum",
-        "write",
+        "writeExt",    "write",
     });
 
     var buffer: [256]u8 = undefined;
@@ -1032,6 +1097,7 @@ test "smoke: every Packer method is instantiated and called" {
     try p.writeStruct(SmokeStruct{ .a = 1 });
     try p.writeUnion(SmokeUnion{ .a = 1 });
     try p.writeEnum(SmokeEnum.a);
+    try p.writeExt(.{ .type = 1, .data = "ab" });
     try p.write(@as(u8, 1));
 
     var map: std.AutoHashMap(u8, u8) = .init(std.testing.allocator);
@@ -1048,7 +1114,8 @@ test "smoke: every Unpacker method is instantiated and called" {
         "readFloat",        "readStringHeader", "readString",     "readStringInto",
         "readBinaryHeader", "readBinary",       "readBinaryInto", "readArray",
         "readArrayInto",    "readMapHeader",    "readMap",        "readMapInto",
-        "readStruct",       "readUnion",        "readEnum",       "read",
+        "readStruct",       "readUnion",        "readEnum",       "readExt",
+        "readArrayHeader",  "peek",             "read",
     });
 
     const alloc = std.testing.allocator;
@@ -1058,6 +1125,19 @@ test "smoke: every Unpacker method is instantiated and called" {
     {
         var r = std.Io.Reader.fixed(&[_]u8{0xc0});
         try unpacker(&r, alloc).readNull();
+    }
+    {
+        var r = std.Io.Reader.fixed(&[_]u8{ 0xd5, 0x01, 'a', 'b' });
+        const ext = try unpacker(&r, alloc).readExt();
+        defer alloc.free(ext.data);
+        try std.testing.expectEqual(@as(i8, 1), ext.type);
+        try std.testing.expectEqualStrings("ab", ext.data);
+    }
+    {
+        var r = std.Io.Reader.fixed(&[_]u8{0x93});
+        try std.testing.expectEqual(Kind.array, try unpacker(&r, alloc).peek());
+        try std.testing.expectEqual(1, r.bufferedLen());
+        try std.testing.expectEqual(@as(u32, 3), try unpacker(&r, alloc).readArrayHeader(u32));
     }
     {
         var r = std.Io.Reader.fixed(&[_]u8{0xc3});
@@ -1321,4 +1401,158 @@ test "items that take no input decode at any length" {
     try std.testing.expectEqual(3, few.len);
     const many = try decodeFromSliceLeaky([]const NoInput, arena.allocator(), "\xdc\x01\x00", .{ .max_prealloc_size = 16 });
     try std.testing.expectEqual(256, many.len);
+}
+
+test "Value through a streaming reader at every buffer size" {
+    // {"long": a string longer than the buffers, "big": 2^64-1, "f": float32,
+    //  "x": ext(5, 20 bytes), "a": [true, nil, {"k": []}]}
+    const long = "a string longer than any of the buffers it trickles through";
+    const msg = "\x85" ++
+        "\xa4long" ++ "\xd9" ++ [_]u8{long.len} ++ long ++
+        "\xa3big\xcf\xff\xff\xff\xff\xff\xff\xff\xff" ++
+        "\xa1f\xca\x3f\xc0\x00\x00" ++
+        "\xa1x\xc7\x14\x05" ++ "0123456789abcdefghij" ++
+        "\xa1a\x93\xc3\xc0\x81\xa1k\x90";
+    for ([_]usize{ 1, 2, 8, 9, 64 }) |buffer_len| {
+        var buffer: [64]u8 = undefined;
+        var trickle = TrickleReader.init(buffer[0..buffer_len], msg);
+        const decoded = try decode(Value, std.testing.allocator, &trickle.reader, .{});
+        defer decoded.deinit();
+        const m = decoded.value.map;
+        try std.testing.expectEqualStrings(long, m.get("long").?.string);
+        try std.testing.expectEqual(std.math.maxInt(u64), m.get("big").?.uint);
+        try std.testing.expectEqual(@as(f32, 1.5), m.get("f").?.float32);
+        try std.testing.expectEqual(@as(i8, 5), m.get("x").?.ext.type);
+        try std.testing.expectEqualStrings("0123456789abcdefghij", m.get("x").?.ext.data);
+        try std.testing.expectEqual(3, m.get("a").?.array.items.len);
+    }
+}
+
+test "Value reads a stream of messages with allow_trailing_data" {
+    var reader = std.Io.Reader.fixed("\x01\x81\xa1a\x02\x91\x03\xa1s");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const opts: DecodeOptions = .{ .allow_trailing_data = true };
+
+    try std.testing.expectEqual(1, (try decodeLeaky(Value, arena.allocator(), &reader, opts)).int);
+    try std.testing.expectEqual(2, (try decodeLeaky(Value, arena.allocator(), &reader, opts)).map.get("a").?.int);
+    try std.testing.expectEqual(3, (try decodeLeaky(Value, arena.allocator(), &reader, opts)).array.items[0].int);
+    try std.testing.expectEqualStrings("s", (try decodeLeaky(Value, arena.allocator(), &reader, opts)).string);
+    try std.testing.expectError(error.UnexpectedEndOfInput, decodeLeaky(Value, arena.allocator(), &reader, opts));
+}
+
+test "msgpackRead and msgpackWrite work on a union, using peek" {
+    const UserRef = union(enum) {
+        id: u64,
+        name: []const u8,
+
+        pub fn msgpackWrite(self: @This(), p: Packer) !void {
+            switch (self) {
+                .id => |id| try p.writeInt(id),
+                .name => |name| try p.writeString(name),
+            }
+        }
+
+        pub fn msgpackRead(u: Unpacker) !@This() {
+            return switch (try u.peek()) {
+                .int => .{ .id = try u.readInt(u64) },
+                .string => .{ .name = try u.readString() },
+                else => error.UnexpectedToken,
+            };
+        }
+    };
+    const Message = struct { from: UserRef, to: ?UserRef };
+
+    var buffer: [64]u8 = undefined;
+    const bytes = try encodeToBuffer(Message{ .from = .{ .id = 7 }, .to = .{ .name = "bob" } }, &buffer);
+    try std.testing.expectEqualSlices(u8, "\x82\xa4from\x07\xa2to\xa3bob", bytes);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const back = try decodeFromSliceLeaky(Message, arena.allocator(), bytes, .{});
+    try std.testing.expectEqual(7, back.from.id);
+    try std.testing.expectEqualStrings("bob", back.to.?.name);
+
+    // The direct entry points use the hooks too.
+    {
+        var w = std.Io.Writer.fixed(&buffer);
+        try packer(&w).writeUnion(UserRef{ .id = 7 });
+        try packUnion(&w, ?UserRef, UserRef{ .name = "x" });
+        try std.testing.expectEqualSlices(u8, "\x07\xa1x", w.buffered());
+        var r = std.Io.Reader.fixed(w.buffered());
+        try std.testing.expectEqual(7, (try unpacker(&r, arena.allocator()).readUnion(UserRef)).id);
+        try std.testing.expectEqualStrings("x", (try unpackUnion(&r, arena.allocator(), ?UserRef)).?.name);
+    }
+
+    const no_to = try decodeFromSliceLeaky(Message, arena.allocator(), "\x82\xa4from\x07\xa2to\xc0", .{});
+    try std.testing.expect(no_to.to == null);
+    try std.testing.expectError(error.UnexpectedToken, decodeFromSliceLeaky(Message, arena.allocator(), "\x82\xa4from\xc3\xa2to\xc0", .{}));
+}
+
+test "msgpackRead and msgpackWrite work on an enum" {
+    // Written as its name in upper case, instead of the default integer.
+    const Level = enum {
+        low,
+        high,
+
+        pub fn msgpackWrite(self: @This(), p: Packer) !void {
+            try p.writeString(switch (self) {
+                .low => "LOW",
+                .high => "HIGH",
+            });
+        }
+
+        pub fn msgpackRead(u: Unpacker) !@This() {
+            var buf: [4]u8 = undefined;
+            const name = u.readStringInto(&buf) catch return error.UnexpectedToken;
+            if (std.mem.eql(u8, name, "LOW")) return .low;
+            if (std.mem.eql(u8, name, "HIGH")) return .high;
+            return error.InvalidEnumTag;
+        }
+    };
+
+    var buffer: [16]u8 = undefined;
+    const bytes = try encodeToBuffer([_]Level{ .high, .low }, &buffer);
+    try std.testing.expectEqualSlices(u8, "\x92\xa4HIGH\xa3LOW", bytes);
+    const back = try decodeFromSliceLeaky([2]Level, null, bytes, .{});
+    try std.testing.expectEqual([2]Level{ .high, .low }, back);
+
+    // The direct entry points use the hooks too.
+    var w = std.Io.Writer.fixed(&buffer);
+    try packer(&w).writeEnum(Level.high);
+    try packEnum(&w, ?Level, .low);
+    try std.testing.expectEqualSlices(u8, "\xa4HIGH\xa3LOW", w.buffered());
+    var r = std.Io.Reader.fixed(w.buffered());
+    try std.testing.expectEqual(Level.high, try unpacker(&r, null).readEnum(Level));
+    try std.testing.expectEqual(@as(?Level, .low), try unpackEnum(&r, ?Level));
+}
+
+test "a recursive msgpackWrite through a pointer can name PackError" {
+    const Branch = struct {
+        value: u8,
+        left: ?*const @This() = null,
+
+        pub fn msgpackWrite(self: @This(), p: Packer) PackError!void {
+            try p.writeArrayHeader(2);
+            try p.writeInt(self.value);
+            try p.write(self.left);
+        }
+    };
+    const leaf: Branch = .{ .value = 2 };
+    var buffer: [16]u8 = undefined;
+    const bytes = try encodeToBuffer(Branch{ .value = 1, .left = &leaf }, &buffer);
+    try std.testing.expectEqualSlices(u8, "\x92\x01\x92\x02\xc0", bytes);
+}
+
+test "an Ext field is written as a MessagePack ext" {
+    const Message = struct { at: Ext, note: ?Ext = null };
+    var buffer: [32]u8 = undefined;
+    const bytes = try encodeToBuffer(Message{ .at = .{ .type = -1, .data = "\x00\x00\x00\x01" } }, &buffer);
+    try std.testing.expectEqualSlices(u8, "\x81\xa2at\xd6\xff\x00\x00\x00\x01", bytes);
+
+    const decoded = try decodeFromSlice(Message, std.testing.allocator, bytes, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(i8, -1), decoded.value.at.type);
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x01", decoded.value.at.data);
+    try std.testing.expect(decoded.value.note == null);
 }

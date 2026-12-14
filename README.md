@@ -196,3 +196,53 @@ const Message = struct {
 };
 ```
 
+
+`msgpackWrite` and `msgpackRead` work on any struct, union or enum, and take over its encoding
+wherever it appears: on its own, as a field, inside an optional, a slice or an array, or through
+`writeUnion`, `readEnum` and the like. The one exception is the payload of an `.as_tagged` union,
+whose fields are written next to the tag. For an optional, a nil is handled before your
+`msgpackRead` is called. `unpacker.peek()` tells you what
+kind of value comes next without consuming it, for a value that can come in more than one form:
+
+```zig
+const UserRef = union(enum) {
+    id: u64,
+    name: []const u8,
+
+    pub fn msgpackWrite(self: UserRef, packer: msgpack.Packer) !void {
+        switch (self) {
+            .id => |id| try packer.writeInt(id),
+            .name => |name| try packer.writeString(name),
+        }
+    }
+
+    pub fn msgpackRead(unpacker: msgpack.Unpacker) !UserRef {
+        return switch (try unpacker.peek()) {
+            .int => .{ .id = try unpacker.readInt(u64) },
+            .string => .{ .name = try unpacker.readString() },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+```
+
+A `msgpackRead` counts as one level toward `max_depth`. One that reads its own type, directly or
+through other types, has to spell out its error sets, since Zig cannot infer them for recursion:
+`msgpack.UnpackError` for `msgpackRead` and `msgpack.PackError` for `msgpackWrite`.
+
+`msgpack.Value` holds a value of any shape, laid out like `std.json.Value` with MessagePack's own
+kinds added: a union of `null`, `bool`, `int` (`i64`), `uint` (`u64`), `float32`, `float64`,
+`string`, `binary`, `array` (`std.ArrayList(msgpack.Value)`), `map`
+(`std.StringArrayHashMapUnmanaged(msgpack.Value)`) and `ext`. It can be decoded on its own, or be
+one field of a struct whose other fields are fixed. An integer that fits an `i64` is an `int`
+whatever its encoded width, and only one above that is a `uint`. A float32 stays a `float32` and
+is written back as one. Integers are written back in their smallest encoding. Maps
+keep their entries in order, and when a key appears more than once, the last value wins. Only
+string keys are supported for now: a map with any other kind of key fails with
+`error.UnexpectedToken`. A `Value` has no `deinit` of its own, so decode it with `decode` or into
+an arena. It is an ordinary type with `msgpackRead` and `msgpackWrite`, built on the public
+`Packer` and `Unpacker`, so it is also a worked example of writing one.
+
+`msgpack.Ext` is an extension value, its type and raw data, which this library does not interpret.
+A field of type `msgpack.Ext` is written as a MessagePack ext, and `packer.writeExt` and
+`unpacker.readExt` read and write one by hand.
