@@ -31,21 +31,21 @@ pub fn getIntSize(comptime T: type, value: T) usize {
     const bits = type_info.int.bits;
 
     if (is_signed) {
-        if (value >= -32 and value <= -1) {
-            return 1;
-        } else if (value >= 0 and value <= 127) {
+        // Non-negative values take the unsigned formats, as `packInt` writes them.
+        if (value >= 0) return getIntSize(@Int(.unsigned, bits), @intCast(value));
+        if (value >= -32) {
             return 1;
         }
-        if (bits == 8 or value >= std.math.minInt(i8) and value <= std.math.maxInt(i8)) {
+        if (bits == 8 or value >= std.math.minInt(i8)) {
             return 1 + @sizeOf(i8);
         }
-        if (bits == 16 or value >= std.math.minInt(i16) and value <= std.math.maxInt(i16)) {
+        if (bits == 16 or value >= std.math.minInt(i16)) {
             return 1 + @sizeOf(i16);
         }
-        if (bits == 32 or value >= std.math.minInt(i32) and value <= std.math.maxInt(i32)) {
+        if (bits == 32 or value >= std.math.minInt(i32)) {
             return 1 + @sizeOf(i32);
         }
-        if (bits == 64 or value >= std.math.minInt(i64) and value <= std.math.maxInt(i64)) {
+        if (bits == 64 or value >= std.math.minInt(i64)) {
             return 1 + @sizeOf(i64);
         }
         @compileError(std.fmt.comptimePrint("Unsupported signed int with {d} bits", .{type_info.int.bits}));
@@ -78,23 +78,24 @@ pub fn packInt(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: T)
     const bits = type_info.int.bits;
 
     if (is_signed) {
-        if (value >= -32 and value <= -1) {
+        // A non-negative value takes the unsigned formats, which are as small
+        // as the signed ones up to 127 and a byte smaller from 128 on, where
+        // a signed format would need the next width up to fit the sign bit.
+        if (value >= 0) return packInt(writer, @Int(.unsigned, bits), @intCast(value));
+        if (value >= -32) {
             try writeByte(writer, @bitCast(@as(i8, @intCast(value))));
             return;
-        } else if (value >= 0 and value <= 127) {
-            try writeByte(writer, @bitCast(@as(u8, @intCast(value))));
-            return;
         }
-        if (bits == 8 or value >= std.math.minInt(i8) and value <= std.math.maxInt(i8)) {
+        if (bits == 8 or value >= std.math.minInt(i8)) {
             return packFixedSizeInt(writer, i8, @intCast(value));
         }
-        if (bits == 16 or value >= std.math.minInt(i16) and value <= std.math.maxInt(i16)) {
+        if (bits == 16 or value >= std.math.minInt(i16)) {
             return packFixedSizeInt(writer, i16, @intCast(value));
         }
-        if (bits == 32 or value >= std.math.minInt(i32) and value <= std.math.maxInt(i32)) {
+        if (bits == 32 or value >= std.math.minInt(i32)) {
             return packFixedSizeInt(writer, i32, @intCast(value));
         }
-        if (bits == 64 or value >= std.math.minInt(i64) and value <= std.math.maxInt(i64)) {
+        if (bits == 64 or value >= std.math.minInt(i64)) {
             return packFixedSizeInt(writer, i64, @intCast(value));
         }
         @compileError(std.fmt.comptimePrint("Unsupported signed int with {d} bits", .{type_info.int.bits}));
@@ -489,6 +490,40 @@ test "writeInt: negative int8" {
     }
 }
 
+test "writeInt: a positive signed value takes the smallest unsigned format" {
+    var buffer: [100]u8 = undefined;
+    inline for (.{ i16, i32, i64 }) |T| {
+        const Case = struct { value: T, bytes: []const u8 };
+        const cases = [_]Case{
+            .{ .value = 127, .bytes = &.{0x7f} },
+            .{ .value = 128, .bytes = &.{ 0xcc, 0x80 } },
+            .{ .value = 255, .bytes = &.{ 0xcc, 0xff } },
+            .{ .value = 256, .bytes = &.{ 0xcd, 0x01, 0x00 } },
+            .{ .value = std.math.maxInt(i16), .bytes = &.{ 0xcd, 0x7f, 0xff } },
+        };
+        for (cases) |c| {
+            var writer = std.Io.Writer.fixed(&buffer);
+            try packInt(&writer, T, c.value);
+            try std.testing.expectEqualSlices(u8, c.bytes, writer.buffered());
+            try std.testing.expectEqual(c.bytes.len, getIntSize(T, c.value));
+            // And it reads back into the same signed type.
+            var reader = std.Io.Reader.fixed(writer.buffered());
+            try std.testing.expectEqual(c.value, try unpackInt(&reader, T));
+        }
+    }
+}
+
+test "getIntSize: signed" {
+    try std.testing.expectEqual(1, getIntSize(i8, 127));
+    try std.testing.expectEqual(1, getIntSize(i8, -32));
+    try std.testing.expectEqual(2, getIntSize(i8, -33));
+    try std.testing.expectEqual(2, getIntSize(i16, 200));
+    try std.testing.expectEqual(3, getIntSize(i16, -200));
+    try std.testing.expectEqual(5, getIntSize(i64, 1 << 31));
+    try std.testing.expectEqual(9, getIntSize(i64, 1 << 32));
+    try std.testing.expectEqual(9, getIntSize(i64, std.math.minInt(i64)));
+}
+
 test "writeInt: positive int16" {
     var buffer: [100]u8 = undefined;
     inline for (int_types) |T| {
@@ -496,7 +531,7 @@ test "writeInt: positive int16" {
         if (info.signedness == .signed and info.bits >= 16) {
             var writer = std.Io.Writer.fixed(&buffer);
             try packInt(&writer, T, 20000);
-            try std.testing.expectEqualSlices(u8, &.{ 0xd1, 0x4e, 0x20 }, writer.buffered());
+            try std.testing.expectEqualSlices(u8, &.{ 0xcd, 0x4e, 0x20 }, writer.buffered());
         }
     }
 }
@@ -520,7 +555,7 @@ test "writeInt: positive int32" {
         if (info.signedness == .signed and info.bits >= 32) {
             var writer = std.Io.Writer.fixed(&buffer);
             try packInt(&writer, T, 2000000000);
-            try std.testing.expectEqualSlices(u8, &.{ 0xd2, 0x77, 0x35, 0x94, 0x0 }, writer.buffered());
+            try std.testing.expectEqualSlices(u8, &.{ 0xce, 0x77, 0x35, 0x94, 0x0 }, writer.buffered());
         }
     }
 }
@@ -544,7 +579,7 @@ test "writeInt: positive int64" {
         if (info.signedness == .signed and info.bits >= 64) {
             var writer = std.Io.Writer.fixed(&buffer);
             try packInt(&writer, T, 8000000000000000000);
-            try std.testing.expectEqualSlices(u8, &.{ 0xd3, 0x6f, 0x5, 0xb5, 0x9d, 0x3b, 0x20, 0x0, 0x0 }, writer.buffered());
+            try std.testing.expectEqualSlices(u8, &.{ 0xcf, 0x6f, 0x5, 0xb5, 0x9d, 0x3b, 0x20, 0x0, 0x0 }, writer.buffered());
         }
     }
 }

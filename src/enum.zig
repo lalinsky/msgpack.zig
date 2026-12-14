@@ -1,6 +1,9 @@
 const std = @import("std");
 
 const maybePackNull = @import("null.zig").maybePackNull;
+const packer = @import("msgpack.zig").packer;
+const unpackCustomAt = @import("any.zig").unpackCustomAt;
+const NoAllocator = @import("utils.zig").NoAllocator;
 
 const getIntSize = @import("int.zig").getIntSize;
 const packInt = @import("int.zig").packInt;
@@ -39,6 +42,7 @@ pub fn getEnumSize(comptime T: type, value: T) usize {
 pub fn packEnum(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: T) !void {
     const Type = assertEnumType(T);
     const value: Type = try maybePackNull(writer, T, value_or_maybe_null) orelse return;
+    if (comptime std.meta.hasFn(Type, "msgpackWrite")) return value.msgpackWrite(packer(writer));
 
     const tag_type = @typeInfo(Type).@"enum".tag_type;
     const int_value = @intFromEnum(value);
@@ -48,6 +52,9 @@ pub fn packEnum(writer: *std.Io.Writer, comptime T: type, value_or_maybe_null: T
 
 pub fn unpackEnum(reader: *std.Io.Reader, comptime T: type) !T {
     const Type = assertEnumType(T);
+    // With no allocator here, a custom reader cannot allocate. Through an
+    // `Unpacker` it gets the unpacker's.
+    if (comptime std.meta.hasFn(Type, "msgpackRead")) return unpackCustomAt(reader, NoAllocator.allocator(), T, .{});
     const tag_type = @typeInfo(Type).@"enum".tag_type;
 
     // Construct the optional tag type to match T's optionality

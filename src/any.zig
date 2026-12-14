@@ -26,6 +26,7 @@ const unpackFixedArray = @import("array.zig").unpackFixedArray;
 
 const unpackNullIfPresent = @import("null.zig").unpackNullIfPresent;
 const DecodeError = @import("msgpack.zig").DecodeError;
+const PackError = @import("msgpack.zig").PackError;
 const isOptional = @import("utils.zig").isOptional;
 
 const packStruct = @import("struct.zig").packStruct;
@@ -33,6 +34,10 @@ const unpackStructAt = @import("struct.zig").unpackStructAt;
 
 const packUnion = @import("union.zig").packUnion;
 const unpackUnionAt = @import("union.zig").unpackUnionAt;
+
+const packer = @import("msgpack.zig").packer;
+const Unpacker = @import("msgpack.zig").Unpacker;
+const nest = @import("utils.zig").nest;
 
 const packEnum = @import("enum.zig").packEnum;
 const unpackEnum = @import("enum.zig").unpackEnum;
@@ -56,6 +61,15 @@ inline fn isString(comptime T: type) bool {
 
 pub fn packAny(writer: *std.Io.Writer, value: anytype) !void {
     const T = @TypeOf(value);
+    // A type that writes itself takes over before anything else looks at
+    // it, whatever kind of type it is.
+    if (comptime std.meta.hasFn(NonOptional(T), "msgpackWrite")) {
+        if (comptime isOptional(T)) {
+            const payload = value orelse return packNull(writer);
+            return payload.msgpackWrite(packer(writer));
+        }
+        return value.msgpackWrite(packer(writer));
+    }
     switch (@typeInfo(T)) {
         .void => return packNull(writer),
         .bool => return packBool(writer, value),
@@ -114,6 +128,7 @@ pub fn unpackAny(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime 
 
 /// `unpackAny` for a value inside `depth` enclosing containers.
 pub fn unpackAnyAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
+    if (comptime std.meta.hasFn(NonOptional(T), "msgpackRead")) return unpackCustomAt(reader, allocator, T, ctx);
     switch (@typeInfo(NonOptional(T))) {
         .void => return unpackNull(reader),
         .bool => return unpackBool(reader, T),
@@ -140,11 +155,29 @@ pub fn unpackAnyAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptim
     @compileError("Unsupported type '" ++ @typeName(T) ++ "'");
 }
 
+/// Hands the value to `T.msgpackRead`. A custom reader decides its own
+/// encoding, so it cannot be asked to recognise a nil: for an optional `T`
+/// the nil is taken care of here, before handing over. The custom reader
+/// counts as one level of nesting, so a type that reads itself recursively
+/// still stops at `max_depth`.
+pub fn unpackCustomAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) !T {
+    if (isOptional(T) and try unpackNullIfPresent(reader)) return null;
+    const inner = try nest(ctx);
+    const u: Unpacker = .{
+        .reader = reader,
+        .allocator = allocator,
+        .depth = inner.depth,
+        .max_prealloc_size = inner.max_prealloc_size,
+    };
+    return try NonOptional(T).msgpackRead(u);
+}
+
 /// A struct or union reached through a pointer may be recursive, holding a
 /// pointer to its own type. Its inferred error set would then depend on itself,
 /// which Zig rejects as a dependency loop, so the recursion through such a
 /// pointer goes through a function with an explicit error set: `UnpackError`
-/// for unpacking, and `anyerror` for packing, which has no explicit set yet.
+/// for unpacking, and `anyerror` for packing, since a `msgpackWrite` may
+/// return errors of its own.
 fn isContainer(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => true,
@@ -156,9 +189,7 @@ fn packPointee(writer: *std.Io.Writer, value: anytype) anyerror!void {
     return packAny(writer, value.*);
 }
 
-/// `DecodeError` with the reader's own `EndOfStream`, which only the decode
-/// functions turn into `UnexpectedEndOfInput`.
-const UnpackError = DecodeError || error{EndOfStream};
+const UnpackError = @import("msgpack.zig").UnpackError;
 
 fn unpackPointerToContainer(reader: *std.Io.Reader, allocator: std.mem.Allocator, comptime T: type, ctx: Context) UnpackError!T {
     return unpackPointer(reader, allocator, T, ctx);

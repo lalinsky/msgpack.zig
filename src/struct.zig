@@ -31,6 +31,7 @@ const Context = @import("utils.zig").Context;
 
 const packAny = @import("any.zig").packAny;
 const unpackAnyAt = @import("any.zig").unpackAnyAt;
+const unpackCustomAt = @import("any.zig").unpackCustomAt;
 
 const packer = @import("msgpack.zig").packer;
 const Unpacker = @import("msgpack.zig").Unpacker;
@@ -302,18 +303,7 @@ pub fn unpackStructAt(reader: *std.Io.Reader, allocator: std.mem.Allocator, comp
 
     const has_custom_read_fn = std.meta.hasFn(Type, "msgpackRead");
     if (has_custom_read_fn) {
-        // A custom reader decides its own encoding, so it cannot be asked to
-        // recognise a nil. The formats below carry optionality in their own
-        // header, but here the check has to happen before handing over.
-        if (isOptional(T) and try unpackNullIfPresent(reader)) return null;
-        const inner = try nest(ctx);
-        const u: Unpacker = .{
-            .reader = reader,
-            .allocator = allocator,
-            .depth = inner.depth,
-            .max_prealloc_size = inner.max_prealloc_size,
-        };
-        return try Type.msgpackRead(u);
+        return unpackCustomAt(reader, allocator, T, ctx);
     } else {
         const format = comptime if (std.meta.hasFn(Type, "msgpackFormat")) Type.msgpackFormat() else default_struct_format;
         switch (format) {
