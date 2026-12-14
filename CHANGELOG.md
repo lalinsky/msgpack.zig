@@ -7,37 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-14
+
 ### Added
-- `DecodeOptions`, the last argument of `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`, with `allow_trailing_data`
-- `max_depth`, 256 as in json.zig: decoding fails with `error.DepthLimitExceeded` when values nest deeper than that, including values stepped over by `skipAny` and `skip_unknown_fields`
-- `DecodeOptions.max_prealloc_size`, 64 KiB by default: the largest string, binary, array or map that is allocated whole as soon as its length is read. Larger ones grow as their data arrives. `Unpacker` has the same field
-- `msgpack.Value`, for a value of any shape, laid out like `std.json.Value` with MessagePack's own kinds added. It decodes and encodes like any other type, so it can also be one field of an otherwise fixed struct. Only maps with string keys are supported
-- `msgpack.Ext`, an extension value kept as its type and raw data, with `Packer.writeExt`, `Unpacker.readExt`, `packExt` and `unpackExt`. A field of type `Ext` is written as a MessagePack ext
-- `Unpacker.peek()`, which tells what kind of value comes next without consuming it, and `Unpacker.readArrayHeader`, the counterpart of `Packer.writeArrayHeader`
-- `msgpack.UnpackError` and `msgpack.PackError`, the error sets for a `msgpackRead` or `msgpackWrite` that calls itself, other than a `msgpackWrite` that recurses through a pointer
-- An integer decodes into a float, since encoders without a separate float type, such as JavaScript's, write `5.0` as the integer `5`. An integer too large for the float type decodes to infinity, as a float64 would
+
+- `msgpack.Value` represents messages and fields whose shape is known only at runtime. It supports string-keyed maps and preserves the distinction between 32-bit and 64-bit floats.
+- `msgpack.Ext` stores a MessagePack extension's signed type ID and raw payload. Use it as a field type or read and write it with `Unpacker.readExt`, `Packer.writeExt`, `unpackExt`, and `packExt`.
+- `Unpacker.peek()` reports the kind of the next value without consuming it. `Unpacker.readArrayHeader` reads an array's length before its elements.
+- `msgpack.UnpackError` and `msgpack.PackError` provide explicit error sets for recursive custom readers and writers. Writers that recurse through a pointer can use inferred `!void`.
+- Decoding accepts MessagePack integers for Zig float destinations, for interoperability with encoders that represent whole numbers as integers. The conversion can round to infinity for a narrow float type such as `f16`.
 
 ### Changed
-- `msgpackRead` and `msgpackWrite` work on unions and enums too, not only on structs, and take over a type's encoding wherever it appears, including through `writeUnion`, `readUnion`, `writeEnum`, `readEnum`, `packUnion`, `unpackUnion`, `packEnum` and `unpackEnum`. The payload of an `.as_tagged` union is still written field by field next to the tag
-- A signed integer that is zero or positive is written in the unsigned formats, which is a byte shorter from 128 on: an `i64` holding 200 is now `cc c8` instead of `d1 00 c8`. Every MessagePack decoder reads either form, this one included, but the encoded bytes change
-- `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky` take a `DecodeOptions` as their last argument; pass `.{}` for the defaults
-- Decoding fails with `error.TrailingData` when bytes follow the message, instead of ignoring them. Pass `.{ .allow_trailing_data = true }` to read a stream of messages
-- Decoding errors are renamed to follow `std.json` and match json.zig; update any `catch` or `switch` that names them:
-  - `EndOfStream` is `UnexpectedEndOfInput` when returned from `decode`, `decodeLeaky`, `decodeFromSlice` and `decodeFromSliceLeaky`
-  - `InvalidFormat` is split: `SyntaxError` for bytes that are not MessagePack, such as the unassigned 0xc1, and `UnexpectedToken` for a valid value of the wrong kind for the type, such as a string where an integer belongs, or an array of the wrong length for a fixed-size array or a struct encoded as an array
-  - `Null` is `UnexpectedToken`
-  - `IntegerOverflow` is `Overflow`
-  - `UnknownStructField` is `UnknownField`, and `MissingStructFields` is `MissingField`
-  - `UnknownUnionField` is `UnknownUnionVariant`, and `InvalidTagField` is `MissingUnionTag`, which is also what an `.as_tagged` union map whose first key is not a string now fails with
-  - `InvalidUnionFieldCount` is `UnknownUnionVariant` for an empty map and `UnexpectedToken` for a map with more than one entry
-  - `InvalidTaggedUnionFieldCount` is `MissingUnionTag` for an empty map and `UnknownField` for a `void` variant with more entries than its tag, unless `skip_unknown_fields` is set, which now steps over them
-  - A string of the wrong length for a `[N]u8` is `LengthMismatch`
-  - A struct or union map, or a struct encoded as an array, with more than 65535 entries is no longer `IntegerOverflow`; its entries are read like any other, so the error is the one they cause, such as `UnexpectedToken` for an array with the wrong number of items
-- A map that names the same struct field twice fails with `error.DuplicateField`, instead of the last value winning
-- Encoding or decoding an `.as_tagged` union with a variant that is neither `void` nor a struct is a compile error, instead of `error.TaggedUnionUnsupportedFieldType` at runtime
+
+- `decode`, `decodeLeaky`, `decodeFromSlice`, and `decodeFromSliceLeaky` now require a final `DecodeOptions` argument. Pass `.{}` for the defaults. Decoding now returns `error.TrailingData` when bytes follow the first message. Pass `.{ .allow_trailing_data = true }` to read consecutive messages from a reader.
+- Duplicate struct fields fail with `error.DuplicateField`. Nesting beyond `msgpack.max_depth` (256) fails with `error.DepthLimitExceeded`, including values skipped by `skipAny` or `skip_unknown_fields`.
+- Custom `msgpackRead` and `msgpackWrite` methods now work on structs, unions, and enums through both generic and type-specific APIs. An `.as_tagged` union still processes its payload field by field alongside the tag. A variant whose payload is neither a struct nor `void` now fails at compile time with this format.
+- Nonnegative signed integers now use unsigned MessagePack encodings when they exceed the positive fixint range. For example, an `i64` holding 200 now encodes as `cc c8`. The decoder continues to accept the old encoding.
+- Decoding errors follow `std.json` where the cases match and share names with json.zig. Update error handling that refers to the previous names.
+
+| Previous error | New behavior |
+| --- | --- |
+| `EndOfStream` | `UnexpectedEndOfInput` in the four high-level decode functions. |
+| `InvalidFormat` | `SyntaxError` for invalid MessagePack bytes, such as the reserved byte `0xc1`. A valid value of the wrong kind or shape returns `UnexpectedToken`. A string of the wrong length for a `[N]u8` returns `LengthMismatch`. |
+| `Null` | `UnexpectedToken` for `nil` where the destination type requires a value. |
+| `IntegerOverflow` | `Overflow` for an integer that does not fit the destination type. Struct and union container lengths above 65,535 are now handled by the normal format checks. |
+| `UnknownStructField`, `MissingStructFields` | `UnknownField`, `MissingField`, respectively. |
+| `UnknownUnionField`, `InvalidTagField` | `UnknownUnionVariant`, `MissingUnionTag`, respectively. `MissingUnionTag` also covers a non-string first key in an `.as_tagged` union map. |
+| `InvalidUnionFieldCount` | `UnknownUnionVariant` for an empty union map, or `UnexpectedToken` for a union map with multiple entries in the single-entry format. |
+| `InvalidTaggedUnionFieldCount` | `MissingUnionTag` for an empty tagged union map. Extra entries on a `void` variant return `UnknownField` unless `skip_unknown_fields` is enabled. |
 
 ### Fixed
-- A length in the input was allocated in full before its data was read, so a 5-byte message claiming a 4 GB string made the decode allocate 4 GB. A length is now only trusted up to `max_prealloc_size`, and past it the value grows as its data arrives, so what a message can make the decode allocate is proportional to what it really carries, plus at most `max_prealloc_size` per level of nesting
+
+- A large declared length can no longer force an up-front allocation for the entire value when its data is still unread. `DecodeOptions.max_prealloc_size` (64 KiB by default) controls preallocation for strings, binary data, arrays, and maps. Larger values grow as their data arrives. Fully buffered strings and binary payloads can still be allocated in full.
 
 ## [0.10.0] - 2026-10-26
 
@@ -125,7 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release
 
-[Unreleased]: https://github.com/lalinsky/msgpack.zig/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/lalinsky/msgpack.zig/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/lalinsky/msgpack.zig/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/lalinsky/msgpack.zig/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/lalinsky/msgpack.zig/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/lalinsky/msgpack.zig/compare/v0.7.0...v0.8.0
