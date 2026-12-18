@@ -14,7 +14,7 @@ Requires Zig 0.16 or 0.17.
 Add the latest release to `build.zig.zon`.
 
 ```bash
-zig fetch --save "git+https://github.com/lalinsky/msgpack.zig?ref=v0.11.0"
+zig fetch --save "git+https://github.com/lalinsky/msgpack.zig#v0.11.0"
 ```
 
 In `build.zig`, add the `msgpack` import to your executable's root module.
